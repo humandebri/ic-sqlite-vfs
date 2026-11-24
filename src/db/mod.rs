@@ -199,6 +199,26 @@ impl Db {
     pub fn refresh_checksum_chunk(max_bytes: u64) -> Result<ChecksumRefresh, DbError> {
         Self::default_handle()?.refresh_checksum_chunk(max_bytes)
     }
+
+    /// Atomically applies a batch of 1-based SQLite page deltas to the stable
+    /// memory database image and invalidates cached SQLite connections.
+    pub fn apply_page_delta(
+        page_size: u32,
+        commit_pages: u32,
+        changed_pages: &[(u32, &[u8])],
+    ) -> Result<u64, DbError> {
+        Self::default_handle()?.apply_page_delta(page_size, commit_pages, changed_pages)
+    }
+
+    /// Reads one 1-based raw SQLite page from the published stable image.
+    pub fn read_raw_page(pgno: u32) -> Result<Vec<u8>, DbError> {
+        Self::default_handle()?.read_raw_page(pgno)
+    }
+
+    /// Returns the number of published SQLite pages in the stable image.
+    pub fn page_count() -> Result<u32, DbError> {
+        Self::default_handle()?.page_count()
+    }
 }
 
 impl DbHandle {
@@ -473,5 +493,88 @@ struct OverlayGuard;
 impl Drop for OverlayGuard {
     fn drop(&mut self) {
         stable_blob::rollback_update();
+    }
+}
+
+impl DbHandle {
+    pub fn apply_page_delta(
+        self,
+        page_size: u32,
+        commit_pages: u32,
+        changed_pages: &[(u32, &[u8])],
+    ) -> Result<u64, DbError> {
+        let expected_page_size = crate::config::SQLITE_PAGE_SIZE as u32;
+        if page_size != expected_page_size {
+            return Err(DbError::Sqlite(
+                1,
+                format!(
+                    "unsupported page_size {page_size}: ic-sqlite-vfs requires {expected_page_size}"
+                ),
+            ));
+        }
+        if commit_pages == 0 {
+            return Err(DbError::Sqlite(
+                1,
+                "commit_pages must be >= 1".to_string(),
+            ));
+        }
+
+        self.with_context(|| {
+            reject_active_read_connection(self.context)?;
+            clear_read_connection(self.context);
+            clear_write_connection(self.context);
+
+            let _db_size = stable_blob::begin_update()?;
+            let _overlay_guard = OverlayGuard;
+
+            for (pgno, data) in changed_pages {
+                if *pgno == 0 || *pgno > commit_pages {
+                    return Err(DbError::Sqlite(
+                        1,
+                        format!("invalid 1-based page number {pgno} for commit_pages={commit_pages}"),
+                    ));
+                }
+                if data.len() != page_size as usize {
+                    return Err(DbError::Sqlite(
+                        1,
+                        format!(
+                            "page {pgno} length {} does not match page_size {page_size}",
+                            data.len()
+                        ),
+                    ));
+                }
+                let offset = u64::from(*pgno - 1) * u64::from(page_size);
+                stable_blob::write_at(offset, data)?;
+            }
+
+            let target_size = u64::from(commit_pages) * u64::from(page_size);
+            stable_blob::truncate(target_size)?;
+            stable_blob::commit_update()?;
+            std::mem::forget(_overlay_guard);
+
+            clear_read_connection(self.context);
+            clear_write_connection(self.context);
+
+            let checksum = stable_blob::refresh_checksum()?;
+            Ok(checksum)
+        })
+    }
+
+    pub fn read_raw_page(self, pgno: u32) -> Result<Vec<u8>, DbError> {
+        if pgno == 0 {
+            return Err(DbError::Sqlite(1, "page number must be 1-based".to_string()));
+        }
+        self.with_context(|| {
+            let page = stable_blob::read_base_page(u64::from(pgno - 1))?;
+            Ok(page)
+        })
+    }
+
+    pub fn page_count(self) -> Result<u32, DbError> {
+        self.with_context(|| {
+            let size = stable_blob::file_size()?;
+            let pages = stable_blob::page_count_for_size(size)?;
+            Ok(pages as u32)
+        })
     }
 }

@@ -23,6 +23,15 @@ pub trait FromColumn: Sized {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextLen(pub usize);
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColumnValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
 impl Row<'_> {
     pub(crate) fn new(raw: *mut ffi::sqlite3_stmt) -> Self {
         Self {
@@ -31,9 +40,25 @@ impl Row<'_> {
         }
     }
 
+    pub fn column_count(&self) -> usize {
+        usize::try_from(unsafe { ffi::sqlite3_column_count(self.raw) }).unwrap_or(0)
+    }
+
     pub fn get<T: FromColumn>(&self, index: usize) -> Result<T, DbError> {
         self.check_index(index)?;
         T::read(self, index)
+    }
+
+    pub fn get_value(&self, index: usize) -> Result<ColumnValue, DbError> {
+        self.check_index(index)?;
+        match self.column_type(index)? {
+            ffi::SQLITE_NULL => Ok(ColumnValue::Null),
+            ffi::SQLITE_INTEGER => Ok(ColumnValue::Integer(self.get::<i64>(index)?)),
+            ffi::SQLITE_FLOAT => Ok(ColumnValue::Real(self.get::<f64>(index)?)),
+            ffi::SQLITE_TEXT => Ok(ColumnValue::Text(self.get::<String>(index)?)),
+            ffi::SQLITE_BLOB => Ok(ColumnValue::Blob(self.get::<Vec<u8>>(index)?)),
+            _ => Ok(ColumnValue::Null),
+        }
     }
 
     // Count SQLite payload before the user mapper can allocate owned values.
