@@ -48,6 +48,8 @@ src/db/migrate.rs:pub version: u64,
 src/db/mod.rs:pub enum DbError {
 src/db/mod.rs:pub fn adopt_migration_checksums(
 src/db/mod.rs:pub fn adopt_migration_checksums(migrations: &[migrate::Migration]) -> Result<(), DbError> {
+src/db/mod.rs:pub fn apply_page_delta(
+src/db/mod.rs:pub fn apply_page_delta(
 src/db/mod.rs:pub fn db_checksum() -> Result<u64, DbError> {
 src/db/mod.rs:pub fn db_checksum(self) -> Result<u64, DbError> {
 src/db/mod.rs:pub fn init(memory: DbMemory) -> Result<(), DbError> {
@@ -56,12 +58,16 @@ src/db/mod.rs:pub fn integrity_check() -> Result<String, DbError> {
 src/db/mod.rs:pub fn integrity_check(self) -> Result<String, DbError> {
 src/db/mod.rs:pub fn migrate(migrations: &[migrate::Migration]) -> Result<(), DbError> {
 src/db/mod.rs:pub fn migrate(self, migrations: &[migrate::Migration]) -> Result<(), DbError> {
+src/db/mod.rs:pub fn page_count() -> Result<u32, DbError> {
+src/db/mod.rs:pub fn page_count(self) -> Result<u32, DbError> {
 src/db/mod.rs:pub fn query<T, F>(f: F) -> Result<T, DbError>
 src/db/mod.rs:pub fn query<T, F>(self, f: F) -> Result<T, DbError>
 src/db/mod.rs:pub fn query_profiled<T, F>(self, sql: &str, values: &[&dyn ToSql], map: F) -> QueryReport<T>
 src/db/mod.rs:pub fn query_profiled<T, F>(sql: &str, values: &[&dyn ToSql], map: F) -> QueryReport<T>
 src/db/mod.rs:pub fn query_with_budget<T, F>(
 src/db/mod.rs:pub fn query_with_budget<T, F>(
+src/db/mod.rs:pub fn read_raw_page(pgno: u32) -> Result<Vec<u8>, DbError> {
+src/db/mod.rs:pub fn read_raw_page(self, pgno: u32) -> Result<Vec<u8>, DbError> {
 src/db/mod.rs:pub fn refresh_checksum() -> Result<u64, DbError> {
 src/db/mod.rs:pub fn refresh_checksum(self) -> Result<u64, DbError> {
 src/db/mod.rs:pub fn refresh_checksum_chunk(max_bytes: u64) -> Result<ChecksumRefresh, DbError> {
@@ -123,7 +129,10 @@ src/db/query.rs:pub struct StatementMetrics {
 src/db/query.rs:pub struct VfsMetrics {
 src/db/query.rs:pub vfs: Option<VfsMetrics>,
 src/db/query.rs:pub vm_steps: u32,
+src/db/row.rs:pub enum ColumnValue {
+src/db/row.rs:pub fn column_count(&self) -> usize {
 src/db/row.rs:pub fn get<T: FromColumn>(&self, index: usize) -> Result<T, DbError> {
+src/db/row.rs:pub fn get_value(&self, index: usize) -> Result<ColumnValue, DbError> {
 src/db/row.rs:pub struct Row<'row> {
 src/db/row.rs:pub struct TextLen(pub usize);
 src/db/row.rs:pub trait FromColumn: Sized {
@@ -140,7 +149,7 @@ src/db/statement.rs:pub fn metrics(&self) -> crate::db::StatementMetrics {
 src/db/statement.rs:pub fn next_row(&mut self) -> Result<Option<Row<'_>>, DbError> {
 src/db/statement.rs:pub fn next_text_len_zero(&mut self) -> Result<Option<usize>, DbError> {
 src/db/statement.rs:pub fn query<'statement>(
-src/db/statement.rs:pub fn query_all<T, F>(&mut self, values: &[&dyn ToSql], mut f: F) -> Result<Vec<T>, DbError>
+src/db/statement.rs:pub fn query_all<T, F>(&mut self, values: &[&dyn ToSql], f: F) -> Result<Vec<T>, DbError>
 src/db/statement.rs:pub fn query_all_named<T, F>(
 src/db/statement.rs:pub fn query_column<T: FromColumn>(
 src/db/statement.rs:pub fn query_column_named<T: FromColumn>(
@@ -213,7 +222,7 @@ src/lib.rs:pub mod db;
 src/lib.rs:pub use db::{Db, DbError, DbHandle};
 src/lib.rs:pub use stable::memory::{DbMemory, StableMemoryError};
 src/lib.rs:pub use stable::memory_manager::{MemoryId, MemoryManager, MemoryManagerInitError};
-src/lib.rs:pub use stable::raw_memory::DefaultMemoryImpl;
+src/lib.rs:pub use stable::raw_memory::{DefaultMemoryImpl, Memory};
 src/stable/memory.rs:AlreadyInitialized,
 src/stable/memory.rs:ChecksumMismatch { expected: u64, actual: u64 },
 src/stable/memory.rs:ChecksumRefreshChunkEmpty,

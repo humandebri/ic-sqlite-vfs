@@ -18,7 +18,7 @@ and `db_meta.zero_extent_count` remain stable monitoring semantics for `2.x`.
 Generated DID compatibility for unrelated reference methods and the
 `canister-api-test-failpoints` feature are outside the stable contract.
 
-The frozen public Rust surface is tracked by
+The public Rust surface, including additive APIs, is tracked by
 `docs/PUBLIC_API_2_0.snapshot` and checked by
 `scripts/check-public-api-snapshot.sh`.
 
@@ -290,3 +290,17 @@ will not verify these checksums and may add further unverified entries. SQL is
 trusted application input, and direct manipulation of either history table is
 outside this check's protection. The algorithm is SHA-256 (no normalization),
 independent of database-image checksum verification.
+
+## Raw pages and row values (additive)
+
+`Db` and `DbHandle` expose `page_count` and `read_raw_page` for the published
+SQLite image. `apply_page_delta` publishes a batch of page replacements and
+returns the image checksum. Page numbers are one-based. Callers must supply
+pages of `config::SQLITE_PAGE_SIZE` and a consistent SQLite image. Publication
+uses the existing IC message rollback contract and invalidates cached SQLite
+connections.
+
+`db::row::Row::column_count` reports the number of result columns.
+`Row::get_value` returns an owned `db::row::ColumnValue` for a zero-based column
+index, preserving SQLite's storage class. The crate root re-exports `Memory`,
+the backing-memory trait used by `MemoryManager`.
