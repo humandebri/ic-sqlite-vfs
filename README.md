@@ -836,6 +836,17 @@ The write workload numbers exclude a full DB checksum scan from the commit
 path. `db_refresh_checksum` and `db_refresh_checksum_chunk` are separate
 controller verification operations.
 
+### Storage & Checksum Hot-Path Benchmarks (`tests/perf_bench.rs`)
+
+Measured on macOS arm64 (`cargo test --release --test perf_bench -- --ignored --nocapture`, native `VectorMemory`):
+
+| Workload | Before (`main`) | After | Notes |
+| --- | ---: | ---: | --- |
+| `sparse_2000_pages_checksum_x20` | 582.97 ms | **750.21 µs** | ~777x faster via O(log N) FNV-1a zero-page power folding |
+| `end_to_end_apply_delta_2000_pages` | 61.38 ms | **55.70 ms** | ~9% faster bulk page delta + checksum refresh |
+| `sqlite_batch_insert_10k` | 2.78 ms | **2.75 ms** | ~3.6M rows/sec (`execute_text_text` borrowed-binding fast path) |
+| `sqlite_point_read_10k` | 2.78 ms | **2.78 ms** | ~3.6M reads/sec (`query_optional_string_text`) |
+
 ## Tests
 
 ```sh
@@ -868,7 +879,8 @@ Current coverage:
 - in-place commit, truncate, and sparse-extend behavior
 - stable write trap, grow failure, SQLite step error, and panic during update
 - fuzz-style deterministic operation sequences
-- property-based and libFuzzer state-machine operation sequences
+- property-based and libFuzzer state-machine operation sequences (including `tests/bug_regression_pbt.rs`)
+- Verus formal layout & invariant proofs under `proofs/verus/` (zero trusted axioms)
 - long-running transaction endurance
 - PocketIC upgrade persistence
 - wasm import audit: only `ic0.*`
