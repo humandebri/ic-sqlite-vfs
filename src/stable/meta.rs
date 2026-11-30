@@ -7,6 +7,7 @@ use crate::config::{SQLITE_PAGE_SIZE, SUPERBLOCK_OFFSET};
 use crate::stable::memory::{self, ContextId, StableMemoryError};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 const MAGIC: [u8; 8] = *b"ICSQLITE";
 const VERSION: u32 = 8;
@@ -14,6 +15,7 @@ pub const MAX_ZERO_EXTENTS: usize = 1024;
 const ZERO_EXTENT_BYTES: usize = 16;
 const EXTENTS_OFFSET: usize = 160;
 const META_CHECKSUM_OFFSET: usize = 152;
+#[cfg(test)]
 const ENCODED_LEN: usize = EXTENTS_OFFSET + MAX_ZERO_EXTENTS * ZERO_EXTENT_BYTES;
 pub const CURRENT_LAYOUT_VERSION: u64 = 8;
 pub const FLAG_IMPORTING: u64 = 1;
@@ -21,7 +23,7 @@ pub const FLAG_CHECKSUM_STALE: u64 = 1 << 1;
 pub const FLAG_CHECKSUM_REFRESHING: u64 = 1 << 2;
 
 thread_local! {
-    static SUPERBLOCK_CACHE: RefCell<BTreeMap<ContextId, Superblock>> = const { RefCell::new(BTreeMap::new()) };
+    static SUPERBLOCK_CACHE: RefCell<BTreeMap<ContextId, Rc<Superblock>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +87,10 @@ impl Superblock {
     }
 
     pub fn load() -> Result<Self, StableMemoryError> {
+        Ok((*Self::load_cached()?).clone())
+    }
+
+    pub(crate) fn load_cached() -> Result<Rc<Self>, StableMemoryError> {
         let context = memory::active_context_id()?;
         if let Some(block) = SUPERBLOCK_CACHE.with(|cache| cache.borrow().get(&context).cloned()) {
             return Ok(block);
@@ -99,68 +105,98 @@ impl Superblock {
         if memory::size_pages() == 0 {
             let fresh = Self::fresh();
             fresh.store()?;
-            return Ok(fresh);
+            return SUPERBLOCK_CACHE
+                .with(|cache| cache.borrow().get(&context).cloned())
+                .ok_or(StableMemoryError::NotInitialized);
         }
-        let mut bytes = [0_u8; ENCODED_LEN];
-        memory::read_preallocated(SUPERBLOCK_OFFSET, &mut bytes)?;
-        let block = Self::decode(&bytes);
-        if block.magic != MAGIC {
+        // Read only the 160-byte fixed header first; read extent bytes only when present.
+        let mut header = [0_u8; EXTENTS_OFFSET];
+        memory::read_preallocated(SUPERBLOCK_OFFSET, &mut header)?;
+        if header[0..8] != MAGIC {
             return Err(StableMemoryError::ForeignStableMemoryImage);
         }
-        if block.version != VERSION {
+        let version = u32::from_le_bytes(four_slice(&header, 8));
+        if version != VERSION {
             return Err(StableMemoryError::UnsupportedLayoutVersion(u64::from(
-                block.version,
+                version,
             )));
         }
-        if block.layout_version != CURRENT_LAYOUT_VERSION {
-            return Err(StableMemoryError::UnsupportedLayoutVersion(
-                block.layout_version,
-            ));
+        let layout_version = u64::from_le_bytes(eight_slice(&header, 136));
+        if layout_version != CURRENT_LAYOUT_VERSION {
+            return Err(StableMemoryError::UnsupportedLayoutVersion(layout_version));
         }
-        let Ok(zero_extent_count) = usize::try_from(u64::from_le_bytes(eight(&bytes, 144))) else {
+        let Ok(zero_extent_count) = usize::try_from(u64::from_le_bytes(eight_slice(&header, 144)))
+        else {
             return Err(StableMemoryError::MetaChecksumMismatch);
         };
         if zero_extent_count > MAX_ZERO_EXTENTS {
             return Err(StableMemoryError::MetaChecksumMismatch);
         }
-        if !block.verify_checksum() {
+        let mut extent_bytes = Vec::new();
+        if zero_extent_count > 0 {
+            extent_bytes.resize(zero_extent_count * ZERO_EXTENT_BYTES, 0);
+            memory::read_preallocated(
+                SUPERBLOCK_OFFSET + EXTENTS_OFFSET as u64,
+                &mut extent_bytes,
+            )?;
+        }
+        let block = Self::decode_parts(&header, &extent_bytes, zero_extent_count);
+        if !block.verify_checksum()
+            || !block.has_normalized_zero_extents()
+            || block.sqlite_page_size != SQLITE_PAGE_SIZE
+            || block.db_base_offset < crate::config::SUPERBLOCK_SIZE
+            || block.page_count != page_count_for_size(block.db_size)
+            || (block.is_importing() && block.import_written_until > block.import_total_size)
+            || (block.is_checksum_refreshing() && block.checksum_refresh_offset > block.db_size)
+        {
             return Err(StableMemoryError::MetaChecksumMismatch);
         }
-        if !block.has_normalized_zero_extents() {
-            return Err(StableMemoryError::MetaChecksumMismatch);
-        }
-        cache_superblock(&block);
-        Ok(block)
+        let rc = Rc::new(block);
+        cache_superblock_rc(Rc::clone(&rc));
+        Ok(rc)
     }
 
     pub fn store(&self) -> Result<(), StableMemoryError> {
-        self.store_with_capacity_check()
-    }
-
-    fn store_with_capacity_check(&self) -> Result<(), StableMemoryError> {
-        let mut block = self.clone();
-        block.validate_zero_extents()?;
-        block.version = VERSION;
-        block.meta_checksum = block.compute_meta_checksum();
-        let encoded = block.encode();
-        // The zero-extent count bounds the encoded metadata. Bytes from an older
-        // longer extent list may remain after this write, but load/checksum
-        // ignore everything past the current count.
-        memory::write(SUPERBLOCK_OFFSET, &encoded[..block.encoded_len()])?;
-        cache_superblock_owned(block);
-        Ok(())
+        self.store_inner(false)
     }
 
     fn store_preallocated(&self) -> Result<(), StableMemoryError> {
+        self.store_inner(true)
+    }
+
+    fn store_inner(&self, preallocated: bool) -> Result<(), StableMemoryError> {
+        self.validate_zero_extents()?;
         let mut block = self.clone();
-        block.validate_zero_extents()?;
         block.version = VERSION;
-        block.meta_checksum = block.compute_meta_checksum();
-        let encoded = block.encode();
-        // The zero-extent count bounds the encoded metadata. Bytes from an older
-        // longer extent list may remain after this write, but load/checksum
-        // ignore everything past the current count.
-        memory::write_prechecked(SUPERBLOCK_OFFSET, &encoded[..block.encoded_len()])?;
+        let len = block.encoded_len();
+        let mut buf = [0_u8; EXTENTS_OFFSET];
+        block.encode_header(&mut buf, 0);
+        let mut hash = fold_fnv1a64_raw(0xcbf2_9ce4_8422_2325_u64, &buf);
+        let mut extent_buf = Vec::new();
+        if !block.zero_extents.is_empty() {
+            extent_buf.resize(len - EXTENTS_OFFSET, 0);
+            block.encode_extents(&mut extent_buf);
+            hash = fold_fnv1a64_raw(hash, &extent_buf);
+        }
+        block.meta_checksum = hash;
+        buf[META_CHECKSUM_OFFSET..META_CHECKSUM_OFFSET + 8].copy_from_slice(&hash.to_le_bytes());
+
+        if extent_buf.is_empty() {
+            if preallocated {
+                memory::write_prechecked(SUPERBLOCK_OFFSET, &buf)?;
+            } else {
+                memory::write(SUPERBLOCK_OFFSET, &buf)?;
+            }
+        } else {
+            let mut full = Vec::with_capacity(len);
+            full.extend_from_slice(&buf);
+            full.extend_from_slice(&extent_buf);
+            if preallocated {
+                memory::write_prechecked(SUPERBLOCK_OFFSET, &full)?;
+            } else {
+                memory::write(SUPERBLOCK_OFFSET, &full)?;
+            }
+        }
         cache_superblock_owned(block);
         Ok(())
     }
@@ -169,6 +205,7 @@ impl Superblock {
     pub fn set_db_size(size: u64) -> Result<(), StableMemoryError> {
         let mut block = Self::load()?;
         block.db_size = size;
+        block.page_count = page_count_for_size(size);
         block.store_preallocated()
     }
 
@@ -186,23 +223,22 @@ impl Superblock {
         db_size: u64,
         zero_extents: Vec<ZeroExtent>,
     ) -> Result<(), StableMemoryError> {
-        let mut block = Self::load()?;
-        block.db_base_offset = db_base_offset;
-        block.db_size = db_size;
-        block.page_table_offset = 0;
-        block.page_count = page_count_for_size(db_size);
-        block.layout_version = CURRENT_LAYOUT_VERSION;
-        block.zero_extents = zero_extents;
-        block.last_tx_id = block.last_tx_id.saturating_add(1);
-        block.flags |= FLAG_CHECKSUM_STALE;
-        block.clear_checksum_refresh();
-        block.store_preallocated()
+        Self::store_db_image(db_base_offset, db_size, zero_extents, true)
     }
 
     pub(crate) fn store_db_image_without_tx(
         db_base_offset: u64,
         db_size: u64,
         zero_extents: Vec<ZeroExtent>,
+    ) -> Result<(), StableMemoryError> {
+        Self::store_db_image(db_base_offset, db_size, zero_extents, false)
+    }
+
+    fn store_db_image(
+        db_base_offset: u64,
+        db_size: u64,
+        zero_extents: Vec<ZeroExtent>,
+        advance_tx: bool,
     ) -> Result<(), StableMemoryError> {
         let mut block = Self::load()?;
         block.db_base_offset = db_base_offset;
@@ -211,6 +247,11 @@ impl Superblock {
         block.page_count = page_count_for_size(db_size);
         block.layout_version = CURRENT_LAYOUT_VERSION;
         block.zero_extents = zero_extents;
+        if advance_tx {
+            block.last_tx_id = block.last_tx_id.saturating_add(1);
+            block.flags |= FLAG_CHECKSUM_STALE;
+            block.clear_checksum_refresh();
+        }
         block.store_preallocated()
     }
 
@@ -252,8 +293,7 @@ impl Superblock {
         self.checksum_refresh_tx_id = 0;
     }
 
-    fn encode(&self) -> [u8; ENCODED_LEN] {
-        let mut out = [0_u8; ENCODED_LEN];
+    fn encode_header(&self, out: &mut [u8; EXTENTS_OFFSET], meta_checksum: u64) {
         out[0..8].copy_from_slice(&self.magic);
         out[8..12].copy_from_slice(&self.version.to_le_bytes());
         out[12..16].copy_from_slice(&self.sqlite_page_size.to_le_bytes());
@@ -278,60 +318,84 @@ impl Superblock {
                 .unwrap_or(u64::MAX)
                 .to_le_bytes(),
         );
-        out[152..160].copy_from_slice(&self.meta_checksum.to_le_bytes());
+        out[152..160].copy_from_slice(&meta_checksum.to_le_bytes());
+    }
+
+    fn encode_extents(&self, out: &mut [u8]) {
         for (index, extent) in self.zero_extents.iter().take(MAX_ZERO_EXTENTS).enumerate() {
-            let offset = EXTENTS_OFFSET + index * ZERO_EXTENT_BYTES;
+            let offset = index * ZERO_EXTENT_BYTES;
             out[offset..offset + 8].copy_from_slice(&extent.start_page.to_le_bytes());
             out[offset + 8..offset + 16].copy_from_slice(&extent.end_page.to_le_bytes());
         }
+    }
+
+    #[cfg(test)]
+    fn encode(&self) -> [u8; ENCODED_LEN] {
+        let mut out = [0_u8; ENCODED_LEN];
+        let mut header = [0_u8; EXTENTS_OFFSET];
+        self.encode_header(&mut header, self.meta_checksum);
+        out[..EXTENTS_OFFSET].copy_from_slice(&header);
+        self.encode_extents(&mut out[EXTENTS_OFFSET..]);
         out
     }
 
+    #[cfg(test)]
     fn decode(bytes: &[u8; ENCODED_LEN]) -> Self {
-        let zero_extent_count = u64::from_le_bytes(eight(bytes, 144));
-        let mut zero_extents = Vec::new();
-        if let Ok(count) = usize::try_from(zero_extent_count) {
-            if count <= MAX_ZERO_EXTENTS {
-                zero_extents.reserve(count);
-                for index in 0..count {
-                    let offset = EXTENTS_OFFSET + index * ZERO_EXTENT_BYTES;
-                    zero_extents.push(ZeroExtent {
-                        start_page: u64::from_le_bytes(eight(bytes, offset)),
-                        end_page: u64::from_le_bytes(eight(bytes, offset + 8)),
-                    });
-                }
-            }
+        let zero_extent_count = u64::from_le_bytes(eight_slice(bytes, 144));
+        let count = usize::try_from(zero_extent_count)
+            .ok()
+            .filter(|&c| c <= MAX_ZERO_EXTENTS)
+            .unwrap_or(0);
+        Self::decode_parts(
+            bytes[..EXTENTS_OFFSET].try_into().unwrap(),
+            &bytes[EXTENTS_OFFSET..EXTENTS_OFFSET + count * ZERO_EXTENT_BYTES],
+            count,
+        )
+    }
+
+    fn decode_parts(header: &[u8; EXTENTS_OFFSET], extent_bytes: &[u8], count: usize) -> Self {
+        let mut zero_extents = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = index * ZERO_EXTENT_BYTES;
+            zero_extents.push(ZeroExtent {
+                start_page: u64::from_le_bytes(eight_slice(extent_bytes, offset)),
+                end_page: u64::from_le_bytes(eight_slice(extent_bytes, offset + 8)),
+            });
         }
         Self {
-            magic: eight(bytes, 0),
-            version: u32::from_le_bytes(four(bytes, 8)),
-            sqlite_page_size: u32::from_le_bytes(four(bytes, 12)),
-            db_size: u64::from_le_bytes(eight(bytes, 16)),
-            schema_version: u64::from_le_bytes(eight(bytes, 24)),
-            last_tx_id: u64::from_le_bytes(eight(bytes, 32)),
-            flags: u64::from_le_bytes(eight(bytes, 40)),
-            checksum: u64::from_le_bytes(eight(bytes, 48)),
-            import_expected_checksum: u64::from_le_bytes(eight(bytes, 56)),
-            import_written_until: u64::from_le_bytes(eight(bytes, 64)),
-            import_total_size: u64::from_le_bytes(eight(bytes, 72)),
-            import_base_offset: u64::from_le_bytes(eight(bytes, 80)),
-            checksum_refresh_offset: u64::from_le_bytes(eight(bytes, 88)),
-            checksum_refresh_hash: u64::from_le_bytes(eight(bytes, 96)),
-            checksum_refresh_tx_id: u64::from_le_bytes(eight(bytes, 104)),
-            db_base_offset: u64::from_le_bytes(eight(bytes, 112)),
-            page_table_offset: u64::from_le_bytes(eight(bytes, 120)),
-            page_count: u64::from_le_bytes(eight(bytes, 128)),
-            layout_version: u64::from_le_bytes(eight(bytes, 136)),
+            magic: eight_slice(header, 0),
+            version: u32::from_le_bytes(four_slice(header, 8)),
+            sqlite_page_size: u32::from_le_bytes(four_slice(header, 12)),
+            db_size: u64::from_le_bytes(eight_slice(header, 16)),
+            schema_version: u64::from_le_bytes(eight_slice(header, 24)),
+            last_tx_id: u64::from_le_bytes(eight_slice(header, 32)),
+            flags: u64::from_le_bytes(eight_slice(header, 40)),
+            checksum: u64::from_le_bytes(eight_slice(header, 48)),
+            import_expected_checksum: u64::from_le_bytes(eight_slice(header, 56)),
+            import_written_until: u64::from_le_bytes(eight_slice(header, 64)),
+            import_total_size: u64::from_le_bytes(eight_slice(header, 72)),
+            import_base_offset: u64::from_le_bytes(eight_slice(header, 80)),
+            checksum_refresh_offset: u64::from_le_bytes(eight_slice(header, 88)),
+            checksum_refresh_hash: u64::from_le_bytes(eight_slice(header, 96)),
+            checksum_refresh_tx_id: u64::from_le_bytes(eight_slice(header, 104)),
+            db_base_offset: u64::from_le_bytes(eight_slice(header, 112)),
+            page_table_offset: u64::from_le_bytes(eight_slice(header, 120)),
+            page_count: u64::from_le_bytes(eight_slice(header, 128)),
+            layout_version: u64::from_le_bytes(eight_slice(header, 136)),
             zero_extents,
-            meta_checksum: u64::from_le_bytes(eight(bytes, META_CHECKSUM_OFFSET)),
+            meta_checksum: u64::from_le_bytes(eight_slice(header, META_CHECKSUM_OFFSET)),
         }
     }
 
     fn compute_meta_checksum(&self) -> u64 {
-        let mut copy = self.clone();
-        copy.meta_checksum = 0;
-        let encoded = copy.encode();
-        fnv1a64(&encoded[..copy.encoded_len()])
+        let mut header = [0_u8; EXTENTS_OFFSET];
+        self.encode_header(&mut header, 0);
+        let mut hash = fold_fnv1a64_raw(0xcbf2_9ce4_8422_2325_u64, &header);
+        for extent in self.zero_extents.iter().take(MAX_ZERO_EXTENTS) {
+            hash = fold_fnv1a64_raw(hash, &extent.start_page.to_le_bytes());
+            hash = fold_fnv1a64_raw(hash, &extent.end_page.to_le_bytes());
+        }
+        hash
     }
 
     fn has_normalized_zero_extents(&self) -> bool {
@@ -364,37 +428,37 @@ impl Superblock {
 
 #[doc(hidden)]
 pub fn clear_superblock_cache() {
-    SUPERBLOCK_CACHE.with(|cache| cache.borrow_mut().clear());
-}
-
-fn cache_superblock(block: &Superblock) {
-    cache_superblock_owned(block.clone());
+    let _ = SUPERBLOCK_CACHE.try_with(|cache| cache.borrow_mut().clear());
 }
 
 fn cache_superblock_owned(block: Superblock) {
+    cache_superblock_rc(Rc::new(block));
+}
+
+fn cache_superblock_rc(block: Rc<Superblock>) {
     if let Ok(context) = memory::active_context_id() {
-        SUPERBLOCK_CACHE.with(|cache| {
+        let _ = SUPERBLOCK_CACHE.try_with(|cache| {
             cache.borrow_mut().insert(context, block);
         });
     }
 }
 
-fn four(bytes: &[u8; ENCODED_LEN], start: usize) -> [u8; 4] {
-    let mut out = [0_u8; 4];
-    out.copy_from_slice(&bytes[start..start + 4]);
-    out
+fn four_slice(bytes: &[u8], start: usize) -> [u8; 4] {
+    bytes[start..start + 4].try_into().unwrap()
 }
 
-fn eight(bytes: &[u8; ENCODED_LEN], start: usize) -> [u8; 8] {
-    let mut out = [0_u8; 8];
-    out.copy_from_slice(&bytes[start..start + 8]);
-    out
+fn eight_slice(bytes: &[u8], start: usize) -> [u8; 8] {
+    bytes[start..start + 8].try_into().unwrap()
 }
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
+    fold_fnv1a64_raw(0xcbf2_9ce4_8422_2325_u64, bytes)
+}
+
+#[inline(always)]
+pub(crate) fn fold_fnv1a64_raw(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
@@ -685,7 +749,7 @@ mod tests {
         ];
 
         for (offset, expected) in fields {
-            let actual = u64::from_le_bytes(eight(encoded, offset));
+            let actual = u64::from_le_bytes(eight_slice(encoded, offset));
             prop_assert_eq!(actual, expected);
         }
         Ok(())

@@ -183,14 +183,7 @@ impl<M: Memory> MemoryManagerInner<M> {
         assert_eq!(&header[0..3], MAGIC, "Bad magic.");
         assert_eq!(header[3], LAYOUT_VERSION, "Unsupported version.");
         let layout = load_validated_layout(&memory, &header);
-
-        Self {
-            memory,
-            allocated_buckets: layout.allocated_buckets,
-            bucket_size_in_pages: layout.bucket_size_in_pages,
-            memory_sizes_in_pages: layout.memory_sizes_in_pages,
-            memory_buckets: layout.memory_buckets,
-        }
+        Self::from_loaded(memory, layout)
     }
 
     fn try_load(memory: M) -> Result<Self, MemoryManagerInitError> {
@@ -206,14 +199,20 @@ impl<M: Memory> MemoryManagerInner<M> {
         }
         let layout = try_load_validated_layout(&memory, &header)
             .map_err(|error| MemoryManagerInitError::InvalidLayout(error.to_string()))?;
+        Ok(Self::from_loaded(memory, layout))
+    }
 
-        Ok(Self {
+    fn from_loaded(
+        memory: M,
+        layout: crate::stable::memory_manager_validation::LoadedMemoryManager,
+    ) -> Self {
+        Self {
             memory,
             allocated_buckets: layout.allocated_buckets,
             bucket_size_in_pages: layout.bucket_size_in_pages,
             memory_sizes_in_pages: layout.memory_sizes_in_pages,
             memory_buckets: layout.memory_buckets,
-        })
+        }
     }
 
     fn save_header(&self) {
@@ -278,15 +277,23 @@ impl<M: Memory> MemoryManagerInner<M> {
             }
         }
 
+        let old_allocated = self.allocated_buckets;
+        let old_bucket_len = memory_bucket.len();
         let mut rollback = AllocationRollback {
             memory: std::ptr::addr_of!(self.memory),
+            allocated_buckets_ptr: std::ptr::addr_of_mut!(self.allocated_buckets),
+            memory_bucket_ptr: std::ptr::addr_of_mut!(self.memory_buckets[id.0 as usize]),
+            memory_size_ptr: std::ptr::addr_of_mut!(self.memory_sizes_in_pages[id.0 as usize]),
+            old_allocated,
+            old_bucket_len,
+            old_size,
             buckets: rollback_buckets,
             committed: false,
             _memory: std::marker::PhantomData,
         };
         for _ in 0..new_buckets {
             let bucket = BucketId(self.allocated_buckets);
-            memory_bucket.push(bucket);
+            self.memory_buckets[id.0 as usize].push(bucket);
             write_growing(&self.memory, bucket_allocations_address(bucket), &[id.0]);
             rollback.buckets.push(bucket);
             self.allocated_buckets = self
@@ -356,8 +363,12 @@ impl<M: Memory> MemoryManagerInner<M> {
     ) {
         let bucket_size = self.bucket_size_in_bytes();
         let buckets = self.memory_buckets[id as usize].as_slice();
-        let mut bucket_idx = (offset / bucket_size) as usize;
-        let mut bucket_offset = offset % bucket_size;
+        let (mut bucket_idx, mut bucket_offset) = if bucket_size.is_power_of_two() {
+            let shift = bucket_size.trailing_zeros();
+            ((offset >> shift) as usize, offset & (bucket_size - 1))
+        } else {
+            ((offset / bucket_size) as usize, offset % bucket_size)
+        };
         while len > 0 {
             let bucket = buckets.get(bucket_idx).expect("bucket idx out of bounds");
             let bucket_address = self.bucket_address(*bucket);
@@ -399,6 +410,12 @@ impl<M: Memory> MemoryManagerInner<M> {
 
 struct AllocationRollback<'memory, M: Memory> {
     memory: *const M,
+    allocated_buckets_ptr: *mut u16,
+    memory_bucket_ptr: *mut Vec<BucketId>,
+    memory_size_ptr: *mut u64,
+    old_allocated: u16,
+    old_bucket_len: usize,
+    old_size: u64,
     buckets: Vec<BucketId>,
     committed: bool,
     _memory: std::marker::PhantomData<&'memory M>,
@@ -409,6 +426,11 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
         if self.committed || !std::thread::panicking() {
             return;
         }
+        unsafe {
+            *self.allocated_buckets_ptr = self.old_allocated;
+            (*self.memory_bucket_ptr).truncate(self.old_bucket_len);
+            *self.memory_size_ptr = self.old_size;
+        }
         for bucket in self.buckets.iter().copied() {
             let memory = unsafe { &*self.memory };
             write_growing(
@@ -417,5 +439,73 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
                 &[UNALLOCATED_BUCKET_MARKER],
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stable::raw_memory::VectorMemory;
+    use std::cell::Cell;
+
+    #[derive(Clone)]
+    struct FailHeaderWriteMemory {
+        inner: VectorMemory,
+        fail_header_write: Rc<Cell<bool>>,
+    }
+
+    impl Memory for FailHeaderWriteMemory {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn grow(&self, pages: u64) -> i64 {
+            self.inner.grow(pages)
+        }
+
+        fn read(&self, offset: u64, dst: &mut [u8]) {
+            self.inner.read(offset, dst);
+        }
+
+        fn write(&self, offset: u64, src: &[u8]) {
+            if offset == 0 && self.fail_header_write.get() {
+                panic!("injected header write failure");
+            }
+            self.inner.write(offset, src);
+        }
+    }
+
+    #[test]
+    fn grow_rolls_back_virtual_size_on_header_write_panic() {
+        let fail_header_write = Rc::new(Cell::new(false));
+        let raw = FailHeaderWriteMemory {
+            inner: VectorMemory::default(),
+            fail_header_write: Rc::clone(&fail_header_write),
+        };
+        let manager = MemoryManager::init_with_bucket_size(raw, 2);
+        let mem = manager.get(MemoryId::new(1));
+
+        assert_eq!(mem.grow(1), 0);
+        assert_eq!(mem.size(), 1);
+
+        fail_header_write.set(true);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mem.grow(3);
+        }))
+        .is_err();
+        assert!(panicked, "expected injected header write panic");
+
+        // Virtual size must be restored so bounds checks cannot outlive rolled-back buckets.
+        assert_eq!(mem.size(), 1);
+
+        fail_header_write.set(false);
+        assert_eq!(mem.grow(3), 1);
+        assert_eq!(mem.size(), 4);
+
+        let payload = [0x5A_u8; 16];
+        mem.write(3 * STABLE_PAGE_SIZE, &payload);
+        let mut out = [0_u8; 16];
+        mem.read(3 * STABLE_PAGE_SIZE, &mut out);
+        assert_eq!(out, payload);
     }
 }

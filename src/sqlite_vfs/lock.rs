@@ -21,38 +21,33 @@ pub fn lock(level: c_int) {
 }
 
 pub(crate) fn lock_for(context: ContextId, level: c_int) {
-    LOCK_LEVEL.with(|levels| {
+    let _ = LOCK_LEVEL.try_with(|levels| {
         let mut levels = levels.borrow_mut();
-        for (stored_context, current) in levels.iter_mut() {
-            if *stored_context == context {
-                if level > *current {
-                    *current = level;
-                }
-                return;
+        if let Some((_, current)) = levels.iter_mut().find(|(c, _)| *c == context) {
+            if level > *current {
+                *current = level;
             }
+        } else {
+            levels.push((context, level));
         }
-        levels.push((context, level));
     });
 }
 
 #[cfg(test)]
 pub fn unlock(level: c_int) {
-    let Ok(context) = crate::stable::memory::active_context_id() else {
-        return;
-    };
-    unlock_for(context, level);
+    if let Ok(context) = crate::stable::memory::active_context_id() {
+        unlock_for(context, level);
+    }
 }
 
 pub(crate) fn unlock_for(context: ContextId, level: c_int) {
-    LOCK_LEVEL.with(|levels| {
+    let _ = LOCK_LEVEL.try_with(|levels| {
         let mut levels = levels.borrow_mut();
-        for (stored_context, current) in levels.iter_mut() {
-            if *stored_context == context {
-                *current = level;
-                return;
-            }
+        if let Some((_, current)) = levels.iter_mut().find(|(c, _)| *c == context) {
+            *current = level;
+        } else {
+            levels.push((context, level));
         }
-        levels.push((context, level));
     });
 }
 
@@ -67,31 +62,26 @@ pub(crate) fn has_reserved_for(context: ContextId) -> bool {
 
 #[cfg(test)]
 pub fn level() -> c_int {
-    let Ok(context) = crate::stable::memory::active_context_id() else {
-        return 0;
-    };
-    level_for(context)
+    crate::stable::memory::active_context_id()
+        .map(level_for)
+        .unwrap_or(0)
 }
 
 pub(crate) fn level_for(context: ContextId) -> c_int {
-    LOCK_LEVEL.with(|levels| {
-        levels
-            .borrow()
-            .iter()
-            .find_map(|(stored_context, level)| {
-                if *stored_context == context {
-                    Some(*level)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0)
-    })
+    LOCK_LEVEL
+        .try_with(|levels| {
+            levels
+                .borrow()
+                .iter()
+                .find_map(|(c, level)| (*c == context).then_some(*level))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
 }
 
 #[allow(dead_code)]
 pub fn reset_for_tests() {
-    LOCK_LEVEL.with(|levels| levels.borrow_mut().clear());
+    let _ = LOCK_LEVEL.try_with(|levels| levels.borrow_mut().clear());
 }
 
 #[cfg(test)]

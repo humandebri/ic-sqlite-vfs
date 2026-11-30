@@ -28,22 +28,16 @@ impl<'connection> UpdateConnection<'connection> {
         let name = self.next_savepoint_name();
         self.connection
             .execute_batch(&format!("SAVEPOINT {name}"))?;
-        match f(self) {
-            Ok(value) => {
-                self.connection
-                    .execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
-                Ok(value)
-            }
-            Err(error) => {
-                let _ = self
-                    .connection
-                    .execute_batch(&format!("ROLLBACK TRANSACTION TO SAVEPOINT {name}"));
-                let _ = self
-                    .connection
-                    .execute_batch(&format!("RELEASE SAVEPOINT {name}"));
-                Err(error)
-            }
-        }
+        let mut guard = SavepointGuard {
+            connection: self.connection,
+            name,
+            released: false,
+        };
+        let value = f(self)?;
+        self.connection
+            .execute_batch(&format!("RELEASE SAVEPOINT {}", guard.name))?;
+        guard.released = true;
+        Ok(value)
     }
 
     fn next_savepoint_name(&mut self) -> String {
@@ -58,6 +52,25 @@ impl Deref for UpdateConnection<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.connection
+    }
+}
+
+struct SavepointGuard<'connection> {
+    connection: &'connection Connection,
+    name: String,
+    released: bool,
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self
+                .connection
+                .execute_batch(&format!("ROLLBACK TRANSACTION TO SAVEPOINT {}", self.name));
+            let _ = self
+                .connection
+                .execute_batch(&format!("RELEASE SAVEPOINT {}", self.name));
+        }
     }
 }
 

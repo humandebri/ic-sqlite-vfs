@@ -34,55 +34,36 @@ pub fn to_sql_ref<T: ToSql>(value: &T) -> &dyn ToSql {
 impl ToSql for Value<'_> {
     fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
         match self {
-            Value::Text(value) => bind_text(statement, index, value),
-            Value::Integer(value) => bind_i64(statement, index, *value),
-            Value::Real(value) => bind_f64(statement, index, *value),
-            Value::Blob(value) => bind_blob(statement, index, value),
+            Value::Text(v) => bind_text(statement, index, v),
+            Value::Integer(v) => bind_i64(statement, index, *v),
+            Value::Real(v) => bind_f64(statement, index, *v),
+            Value::Blob(v) => bind_blob(statement, index, v),
             Value::Null => bind_null(statement, index),
         }
     }
 }
 
-impl ToSql for &str {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_text(statement, index, self)
-    }
+macro_rules! impl_to_sql {
+    ($($ty:ty => |$s:ident, $stmt:ident, $idx:ident| $body:expr),* $(,)?) => {
+        $(
+            impl ToSql for $ty {
+                fn bind_to(&self, $stmt: *mut ffi::sqlite3_stmt, $idx: c_int) -> Result<(), DbError> {
+                    let $s = self;
+                    $body
+                }
+            }
+        )*
+    };
 }
 
-impl ToSql for String {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_text(statement, index, self)
-    }
-}
-
-impl ToSql for i64 {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_i64(statement, index, *self)
-    }
-}
-
-impl ToSql for f64 {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_f64(statement, index, *self)
-    }
-}
-
-impl ToSql for Vec<u8> {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_blob(statement, index, self)
-    }
-}
-
-impl ToSql for &[u8] {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_blob(statement, index, self)
-    }
-}
-
-impl ToSql for Null {
-    fn bind_to(&self, statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
-        bind_null(statement, index)
-    }
+impl_to_sql! {
+    &str => |v, s, i| bind_text(s, i, v),
+    String => |v, s, i| bind_text(s, i, v),
+    i64 => |v, s, i| bind_i64(s, i, *v),
+    f64 => |v, s, i| bind_f64(s, i, *v),
+    Vec<u8> => |v, s, i| bind_blob(s, i, v),
+    &[u8] => |v, s, i| bind_blob(s, i, v),
+    Null => |_v, s, i| bind_null(s, i),
 }
 
 pub(crate) fn bind_all_with_count(
@@ -108,10 +89,7 @@ pub(crate) fn bind_named_all(
     values: &[(&str, &dyn ToSql)],
 ) -> Result<(), DbError> {
     let expected = named_parameters(statement)?;
-    let provided = values
-        .iter()
-        .map(|(name, _)| *name)
-        .collect::<BTreeSet<_>>();
+    let provided: BTreeSet<&str> = values.iter().map(|(name, _)| *name).collect();
     if provided.len() != values.len() || values.len() != expected.len() {
         return Err(DbError::ParameterCountMismatch {
             expected: expected.len(),
@@ -124,7 +102,7 @@ pub(crate) fn bind_named_all(
         }
     }
     for (name, value) in values {
-        if !expected.iter().any(|expected| expected == name) {
+        if !expected.iter().any(|e| e == name) {
             return Err(DbError::ParameterNotFound((*name).to_string()));
         }
         let name_text = CString::new(*name).map_err(|_| DbError::InteriorNul)?;
@@ -139,7 +117,7 @@ pub(crate) fn bind_named_all(
 
 fn bind_text(statement: *mut ffi::sqlite3_stmt, index: c_int, value: &str) -> Result<(), DbError> {
     let len = c_int::try_from(value.len()).map_err(|_| DbError::TextTooLarge)?;
-    let rc = unsafe {
+    bind_result(unsafe {
         ffi::sqlite3_bind_text(
             statement,
             index,
@@ -147,8 +125,7 @@ fn bind_text(statement: *mut ffi::sqlite3_stmt, index: c_int, value: &str) -> Re
             len,
             ffi::SQLITE_TRANSIENT(),
         )
-    };
-    bind_result(rc)
+    })
 }
 
 fn bind_i64(statement: *mut ffi::sqlite3_stmt, index: c_int, value: i64) -> Result<(), DbError> {
@@ -166,15 +143,17 @@ fn bind_blob(statement: *mut ffi::sqlite3_stmt, index: c_int, value: &[u8]) -> R
     } else {
         value.as_ptr().cast::<c_void>()
     };
-    let rc = unsafe { ffi::sqlite3_bind_blob(statement, index, ptr, len, ffi::SQLITE_TRANSIENT()) };
-    bind_result(rc)
+    bind_result(unsafe {
+        ffi::sqlite3_bind_blob(statement, index, ptr, len, ffi::SQLITE_TRANSIENT())
+    })
 }
 
 fn bind_null(statement: *mut ffi::sqlite3_stmt, index: c_int) -> Result<(), DbError> {
     bind_result(unsafe { ffi::sqlite3_bind_null(statement, index) })
 }
 
-fn bind_result(rc: c_int) -> Result<(), DbError> {
+#[inline(always)]
+pub(crate) fn bind_result(rc: c_int) -> Result<(), DbError> {
     if rc == ffi::SQLITE_OK {
         Ok(())
     } else {
@@ -182,13 +161,9 @@ fn bind_result(rc: c_int) -> Result<(), DbError> {
     }
 }
 
-fn parameter_count(statement: *mut ffi::sqlite3_stmt) -> Result<usize, DbError> {
-    let count = unsafe { ffi::sqlite3_bind_parameter_count(statement) };
-    usize::try_from(count).map_err(|_| DbError::TooManyParameters)
-}
-
 fn named_parameters(statement: *mut ffi::sqlite3_stmt) -> Result<Vec<String>, DbError> {
-    let count = parameter_count(statement)?;
+    let count = usize::try_from(unsafe { ffi::sqlite3_bind_parameter_count(statement) })
+        .map_err(|_| DbError::TooManyParameters)?;
     let mut names = Vec::with_capacity(count);
     for index in 1..=count {
         let index_i32 = c_int::try_from(index).map_err(|_| DbError::TooManyParameters)?;
@@ -196,10 +171,11 @@ fn named_parameters(statement: *mut ffi::sqlite3_stmt) -> Result<Vec<String>, Db
         if name.is_null() {
             return Err(DbError::AnonymousParameterInNamedBind { index });
         }
-        let name = unsafe { CStr::from_ptr(name) }
-            .to_string_lossy()
-            .into_owned();
-        names.push(name);
+        names.push(
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     Ok(names)
 }

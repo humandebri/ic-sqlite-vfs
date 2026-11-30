@@ -115,7 +115,7 @@ unsafe extern "C" fn x_open(
     }
 
     if opens_main_db {
-        let Ok(block) = Superblock::load() else {
+        let Ok(block) = Superblock::load_cached() else {
             record_last_error(ffi::SQLITE_CANTOPEN, "failed to load SQLite superblock");
             return ffi::SQLITE_CANTOPEN;
         };

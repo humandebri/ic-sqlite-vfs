@@ -230,20 +230,7 @@ pub fn write(offset: u64, bytes: &[u8]) -> Result<(), StableMemoryError> {
         memory.write(offset, bytes);
         Ok(())
     })??;
-
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_stable_data_write(bytes.len());
-
-    #[cfg(any(test, feature = "canister-api-test-failpoints"))]
-    if hit_write_trap_failpoint() {
-        fail_after_stable_write();
-    }
-
+    after_stable_write(bytes.len(), true);
     Ok(())
 }
 
@@ -253,49 +240,13 @@ pub(crate) fn write_preallocated(offset: u64, bytes: &[u8]) -> Result<(), Stable
         return Ok(());
     }
     checked_end(offset, bytes.len())?;
-    with_memory(|memory| {
-        debug_assert_capacity(memory, offset, bytes.len(), "write_preallocated");
-        memory.write(offset, bytes);
-    })?;
-
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_stable_data_write(bytes.len());
-
-    #[cfg(any(test, feature = "canister-api-test-failpoints"))]
-    if hit_write_trap_failpoint() {
-        fail_after_stable_write();
-    }
-
-    Ok(())
+    write_prechecked_inner(offset, bytes, true, "write_preallocated")
 }
 
 #[inline(always)]
 pub(crate) fn write_prechecked(offset: u64, bytes: &[u8]) -> Result<(), StableMemoryError> {
     debug_assert!(checked_end(offset, bytes.len()).is_ok());
-    with_memory(|memory| {
-        debug_assert_capacity(memory, offset, bytes.len(), "write_prechecked");
-        memory.write(offset, bytes);
-    })?;
-
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_stable_data_write(bytes.len());
-
-    #[cfg(any(test, feature = "canister-api-test-failpoints"))]
-    if hit_write_trap_failpoint() {
-        fail_after_stable_write();
-    }
-
-    Ok(())
+    write_prechecked_inner(offset, bytes, true, "write_prechecked")
 }
 
 #[inline(always)]
@@ -304,17 +255,47 @@ pub(crate) fn write_prechecked_unmetered(
     bytes: &[u8],
 ) -> Result<(), StableMemoryError> {
     debug_assert!(checked_end(offset, bytes.len()).is_ok());
+    write_prechecked_inner(offset, bytes, false, "write_prechecked_unmetered")
+}
+
+#[inline(always)]
+fn write_prechecked_inner(
+    offset: u64,
+    bytes: &[u8],
+    metered: bool,
+    operation: &str,
+) -> Result<(), StableMemoryError> {
     with_memory(|memory| {
-        debug_assert_capacity(memory, offset, bytes.len(), "write_prechecked_unmetered");
+        debug_assert_capacity(memory, offset, bytes.len(), operation);
         memory.write(offset, bytes);
     })?;
+    after_stable_write(bytes.len(), metered);
+    Ok(())
+}
+
+#[inline(always)]
+fn after_stable_write(len: usize, metered: bool) {
+    #[cfg(any(
+        test,
+        debug_assertions,
+        feature = "bench-profile",
+        feature = "query-metrics"
+    ))]
+    if metered {
+        crate::read_metrics::record_stable_data_write(len);
+    }
+    #[cfg(not(any(
+        test,
+        debug_assertions,
+        feature = "bench-profile",
+        feature = "query-metrics"
+    )))]
+    let _ = (len, metered);
 
     #[cfg(any(test, feature = "canister-api-test-failpoints"))]
     if hit_write_trap_failpoint() {
         fail_after_stable_write();
     }
-
-    Ok(())
 }
 
 fn ensure_memory_capacity(memory: &DbMemory, end_offset: u64) -> Result<(), StableMemoryError> {

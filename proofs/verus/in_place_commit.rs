@@ -384,7 +384,83 @@ proof fn truncate_marks_old_tail_as_zero_masked(before: Image, final_size: nat, 
 {
 }
 
-#[verifier::external_body]
+proof fn normalized_subrange_tail(extents: Seq<ZeroExtent>)
+    requires
+        normalized_zero_extents(extents),
+        extents.len() > 0,
+    ensures
+        normalized_zero_extents(extents.subrange(1, extents.len() as int)),
+{
+    let tail = extents.subrange(1, extents.len() as int);
+    assert forall|i: int| 0 <= i && i < tail.len() implies tail[i].start_page < tail[i].end_page by {
+        assert(tail[i] == extents[i + 1]);
+    };
+    assert forall|l: int, r: int| 0 <= l && l < r && r < tail.len()
+        implies tail[l].end_page < tail[r].start_page by {
+        assert(tail[l] == extents[l + 1]);
+        assert(tail[r] == extents[r + 1]);
+    };
+}
+
+proof fn insert_zero_extent_normalized_lower_bound(
+    extents: Seq<ZeroExtent>,
+    start_page: nat,
+    end_page: nat,
+    bound: nat,
+)
+    requires
+        normalized_zero_extents(extents),
+        start_page < end_page,
+        bound < start_page,
+        forall|i: int| 0 <= i && i < extents.len() ==> bound < extents[i].start_page,
+    ensures
+        forall|i: int| 0 <= i && i < insert_zero_extent_normalized(extents, start_page, end_page).len()
+            ==> bound < insert_zero_extent_normalized(extents, start_page, end_page)[i].start_page,
+    decreases extents.len(),
+{
+    let res = insert_zero_extent_normalized(extents, start_page, end_page);
+    if extents.len() == 0 {
+        assert(res.len() == 1);
+        assert(res[0].start_page == start_page);
+    } else if end_page < extents[0].start_page {
+        assert forall|i: int| 0 <= i && i < res.len() implies bound < res[i].start_page by {
+            if i == 0 {
+                assert(res[0].start_page == start_page);
+            } else {
+                assert(res[i] == extents[i - 1]);
+            }
+        };
+    } else if extents[0].end_page < start_page {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        assert forall|i: int| 0 <= i && i < tail.len() implies bound < tail[i].start_page by {
+            assert(tail[i] == extents[i + 1]);
+        };
+        insert_zero_extent_normalized_lower_bound(tail, start_page, end_page, bound);
+        let rec = insert_zero_extent_normalized(tail, start_page, end_page);
+        assert forall|i: int| 0 <= i && i < res.len() implies bound < res[i].start_page by {
+            if i == 0 {
+                assert(res[0] == extents[0]);
+            } else {
+                assert(res[i] == rec[i - 1]);
+            }
+        };
+    } else {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        let ns = min_page(start_page, extents[0].start_page);
+        let ne = max_page(end_page, extents[0].end_page);
+        assert(bound < extents[0].start_page);
+        assert(bound < ns);
+        assert(ns < ne);
+        assert forall|i: int| 0 <= i && i < tail.len() implies bound < tail[i].start_page by {
+            assert(tail[i] == extents[i + 1]);
+        };
+        insert_zero_extent_normalized_lower_bound(tail, ns, ne, bound);
+        assert(res == insert_zero_extent_normalized(tail, ns, ne));
+    }
+}
+
 proof fn insert_zero_extent_normalized_preserves_normalized(
     extents: Seq<ZeroExtent>,
     start_page: nat,
@@ -394,10 +470,79 @@ proof fn insert_zero_extent_normalized_preserves_normalized(
         normalized_zero_extents(extents),
     ensures
         normalized_zero_extents(insert_zero_extent_normalized(extents, start_page, end_page)),
+    decreases extents.len(),
 {
+    let res = insert_zero_extent_normalized(extents, start_page, end_page);
+    if start_page >= end_page || extents.len() == 0 {
+    } else if end_page < extents[0].start_page {
+        assert forall|i: int| 0 <= i && i < res.len() implies res[i].start_page < res[i].end_page by {
+            if i == 0 {
+                assert(res[0].start_page == start_page && res[0].end_page == end_page);
+            } else {
+                assert(res[i] == extents[i - 1]);
+            }
+        };
+        assert forall|l: int, r: int| 0 <= l && l < r && r < res.len()
+            implies res[l].end_page < res[r].start_page by {
+            if l == 0 {
+                assert(res[0].end_page == end_page);
+                assert(res[r] == extents[r - 1]);
+                if r > 1 {
+                    assert(extents[0].end_page < extents[r - 1].start_page);
+                }
+            } else {
+                assert(res[l] == extents[l - 1]);
+                assert(res[r] == extents[r - 1]);
+            }
+        };
+    } else if extents[0].end_page < start_page {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        insert_zero_extent_normalized_preserves_normalized(tail, start_page, end_page);
+        assert forall|i: int| 0 <= i && i < tail.len() implies extents[0].end_page < tail[i].start_page by {
+            assert(tail[i] == extents[i + 1]);
+        };
+        insert_zero_extent_normalized_lower_bound(tail, start_page, end_page, extents[0].end_page);
+        let rec = insert_zero_extent_normalized(tail, start_page, end_page);
+        assert forall|i: int| 0 <= i && i < res.len() implies res[i].start_page < res[i].end_page by {
+            if i == 0 {
+                assert(res[0] == extents[0]);
+            } else {
+                assert(res[i] == rec[i - 1]);
+            }
+        };
+        assert forall|l: int, r: int| 0 <= l && l < r && r < res.len()
+            implies res[l].end_page < res[r].start_page by {
+            if l == 0 {
+                assert(res[0] == extents[0]);
+                assert(res[r] == rec[r - 1]);
+            } else {
+                assert(res[l] == rec[l - 1]);
+                assert(res[r] == rec[r - 1]);
+            }
+        };
+    } else {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        insert_zero_extent_normalized_preserves_normalized(
+            tail,
+            min_page(start_page, extents[0].start_page),
+            max_page(end_page, extents[0].end_page),
+        );
+    }
 }
 
-#[verifier::external_body]
+proof fn extents_contain_cons(head: ZeroExtent, tail: Seq<ZeroExtent>, page_no: nat)
+    ensures
+        extents_contain(seq![head] + tail, page_no)
+            == (extent_contains(head.start_page, head.end_page, page_no)
+                || extents_contain(tail, page_no)),
+{
+    let full = seq![head] + tail;
+    assert(full[0] == head);
+    assert(full.subrange(1, full.len() as int) =~= tail);
+}
+
 proof fn insert_zero_extent_normalized_matches_mask(
     extents: Seq<ZeroExtent>,
     start_page: nat,
@@ -410,10 +555,60 @@ proof fn insert_zero_extent_normalized_matches_mask(
         zero_extents_after_normalized_insert(extents, start_page, end_page, page_no)
             == (extents_contain(extents, page_no)
                 || extent_contains(start_page, end_page, page_no)),
+    decreases extents.len(),
 {
+    if start_page >= end_page {
+    } else if extents.len() == 0 {
+        extents_contain_cons(ZeroExtent { start_page, end_page }, Seq::empty(), page_no);
+    } else if end_page < extents[0].start_page {
+        extents_contain_cons(ZeroExtent { start_page, end_page }, extents, page_no);
+    } else if extents[0].end_page < start_page {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        insert_zero_extent_normalized_matches_mask(tail, start_page, end_page, page_no);
+        let rec = insert_zero_extent_normalized(tail, start_page, end_page);
+        extents_contain_cons(extents[0], rec, page_no);
+    } else {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        let ns = min_page(start_page, extents[0].start_page);
+        let ne = max_page(end_page, extents[0].end_page);
+        insert_zero_extent_normalized_matches_mask(tail, ns, ne, page_no);
+        // Overlapping/adjacent intervals [start_page, end_page) and [extents[0].start_page, extents[0].end_page)
+        // have union equal to [min(starts), max(ends)).
+        assert(extent_contains(ns, ne, page_no)
+            == (extent_contains(start_page, end_page, page_no)
+                || extent_contains(extents[0].start_page, extents[0].end_page, page_no)));
+    }
 }
 
-#[verifier::external_body]
+proof fn insert_zero_extent_normalized_len_bound(
+    extents: Seq<ZeroExtent>,
+    start_page: nat,
+    end_page: nat,
+)
+    requires
+        normalized_zero_extents(extents),
+    ensures
+        insert_zero_extent_normalized(extents, start_page, end_page).len() <= extents.len() + 1,
+    decreases extents.len(),
+{
+    if start_page >= end_page || extents.len() == 0 || end_page < extents[0].start_page {
+    } else if extents[0].end_page < start_page {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        insert_zero_extent_normalized_len_bound(tail, start_page, end_page);
+    } else {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        insert_zero_extent_normalized_len_bound(
+            tail,
+            min_page(start_page, extents[0].start_page),
+            max_page(end_page, extents[0].end_page),
+        );
+    }
+}
+
 proof fn insert_zero_extent_normalized_merge_len_does_not_grow(
     extents: Seq<ZeroExtent>,
     start_page: nat,
@@ -424,7 +619,36 @@ proof fn insert_zero_extent_normalized_merge_len_does_not_grow(
         insert_merges_existing_extent(extents, start_page, end_page),
     ensures
         insert_zero_extent_normalized(extents, start_page, end_page).len() <= extents.len(),
+    decreases extents.len(),
 {
+    let witness = choose|index: int|
+        0 <= index
+            && index < extents.len()
+            && start_page <= extents[index].end_page
+            && extents[index].start_page <= end_page;
+    if end_page < extents[0].start_page {
+        if witness == 0 {
+            assert(false);
+        } else {
+            assert(extents[0].end_page < extents[witness].start_page);
+            assert(false);
+        }
+    } else if extents[0].end_page < start_page {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        assert(witness > 0);
+        assert(tail[witness - 1] == extents[witness]);
+        assert(insert_merges_existing_extent(tail, start_page, end_page));
+        insert_zero_extent_normalized_merge_len_does_not_grow(tail, start_page, end_page);
+    } else {
+        let tail = extents.subrange(1, extents.len() as int);
+        normalized_subrange_tail(extents);
+        insert_zero_extent_normalized_len_bound(
+            tail,
+            min_page(start_page, extents[0].start_page),
+            max_page(end_page, extents[0].end_page),
+        );
+    }
 }
 
 proof fn truncate_zero_extents_are_normalized(before: Image, final_size: nat)
