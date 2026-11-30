@@ -10,18 +10,26 @@ pub struct TempFile {
 
 impl TempFile {
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> bool {
-        dst.fill(0);
-        let start = match usize::try_from(offset) {
-            Ok(value) => value,
-            Err(_) => return false,
+        if dst.is_empty() {
+            return true;
+        }
+        let Ok(start) = usize::try_from(offset) else {
+            dst.fill(0);
+            return false;
         };
         if start >= self.bytes.len() {
+            dst.fill(0);
             return false;
         }
         let available = self.bytes.len() - start;
         let copied = available.min(dst.len());
         dst[..copied].copy_from_slice(&self.bytes[start..start + copied]);
-        copied == dst.len()
+        if copied < dst.len() {
+            dst[copied..].fill(0);
+            false
+        } else {
+            true
+        }
     }
 
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> bool {

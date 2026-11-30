@@ -183,14 +183,7 @@ impl<M: Memory> MemoryManagerInner<M> {
         assert_eq!(&header[0..3], MAGIC, "Bad magic.");
         assert_eq!(header[3], LAYOUT_VERSION, "Unsupported version.");
         let layout = load_validated_layout(&memory, &header);
-
-        Self {
-            memory,
-            allocated_buckets: layout.allocated_buckets,
-            bucket_size_in_pages: layout.bucket_size_in_pages,
-            memory_sizes_in_pages: layout.memory_sizes_in_pages,
-            memory_buckets: layout.memory_buckets,
-        }
+        Self::from_loaded(memory, layout)
     }
 
     fn try_load(memory: M) -> Result<Self, MemoryManagerInitError> {
@@ -206,14 +199,20 @@ impl<M: Memory> MemoryManagerInner<M> {
         }
         let layout = try_load_validated_layout(&memory, &header)
             .map_err(|error| MemoryManagerInitError::InvalidLayout(error.to_string()))?;
+        Ok(Self::from_loaded(memory, layout))
+    }
 
-        Ok(Self {
+    fn from_loaded(
+        memory: M,
+        layout: crate::stable::memory_manager_validation::LoadedMemoryManager,
+    ) -> Self {
+        Self {
             memory,
             allocated_buckets: layout.allocated_buckets,
             bucket_size_in_pages: layout.bucket_size_in_pages,
             memory_sizes_in_pages: layout.memory_sizes_in_pages,
             memory_buckets: layout.memory_buckets,
-        })
+        }
     }
 
     fn save_header(&self) {
@@ -278,15 +277,21 @@ impl<M: Memory> MemoryManagerInner<M> {
             }
         }
 
+        let old_allocated = self.allocated_buckets;
+        let old_bucket_len = memory_bucket.len();
         let mut rollback = AllocationRollback {
             memory: std::ptr::addr_of!(self.memory),
+            allocated_buckets_ptr: std::ptr::addr_of_mut!(self.allocated_buckets),
+            memory_bucket_ptr: std::ptr::addr_of_mut!(self.memory_buckets[id.0 as usize]),
+            old_allocated,
+            old_bucket_len,
             buckets: rollback_buckets,
             committed: false,
             _memory: std::marker::PhantomData,
         };
         for _ in 0..new_buckets {
             let bucket = BucketId(self.allocated_buckets);
-            memory_bucket.push(bucket);
+            self.memory_buckets[id.0 as usize].push(bucket);
             write_growing(&self.memory, bucket_allocations_address(bucket), &[id.0]);
             rollback.buckets.push(bucket);
             self.allocated_buckets = self
@@ -356,8 +361,12 @@ impl<M: Memory> MemoryManagerInner<M> {
     ) {
         let bucket_size = self.bucket_size_in_bytes();
         let buckets = self.memory_buckets[id as usize].as_slice();
-        let mut bucket_idx = (offset / bucket_size) as usize;
-        let mut bucket_offset = offset % bucket_size;
+        let (mut bucket_idx, mut bucket_offset) = if bucket_size.is_power_of_two() {
+            let shift = bucket_size.trailing_zeros();
+            ((offset >> shift) as usize, offset & (bucket_size - 1))
+        } else {
+            ((offset / bucket_size) as usize, offset % bucket_size)
+        };
         while len > 0 {
             let bucket = buckets.get(bucket_idx).expect("bucket idx out of bounds");
             let bucket_address = self.bucket_address(*bucket);
@@ -399,6 +408,10 @@ impl<M: Memory> MemoryManagerInner<M> {
 
 struct AllocationRollback<'memory, M: Memory> {
     memory: *const M,
+    allocated_buckets_ptr: *mut u16,
+    memory_bucket_ptr: *mut Vec<BucketId>,
+    old_allocated: u16,
+    old_bucket_len: usize,
     buckets: Vec<BucketId>,
     committed: bool,
     _memory: std::marker::PhantomData<&'memory M>,
@@ -408,6 +421,10 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
     fn drop(&mut self) {
         if self.committed || !std::thread::panicking() {
             return;
+        }
+        unsafe {
+            *self.allocated_buckets_ptr = self.old_allocated;
+            (*self.memory_bucket_ptr).truncate(self.old_bucket_len);
         }
         for bucket in self.buckets.iter().copied() {
             let memory = unsafe { &*self.memory };

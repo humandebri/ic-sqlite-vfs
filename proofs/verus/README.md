@@ -24,6 +24,7 @@ production code へ `verus!` macro は混入しない。
 - Superblock little-endian byte round-trip
 - overlay page slicing arithmetic
 - no-op compact invariants
+- implicit invariants: binary-search zero-extent membership equivalence, FNV-1a zero-byte power-folding equivalence, single-page subtraction bound, and superblock non-overlap
 
 対象外:
 
@@ -35,9 +36,7 @@ production code へ `verus!` macro は混入しない。
 - `Rc<RefCell<_>>` runtime borrowing
 - `ic0.stable64_*` system API behavior
 - SQLite C core behavior
-- `#[verifier::external_body]` zero extent lemmas; these are tracked trusted
-  axioms and are covered by Rust property tests against an independent
-  normalizer model
+- Note: all `#[verifier::external_body]` zero-extent lemmas in `in_place_commit.rs` have been formally proved by structural induction (zero trusted axioms remain).
 
 実行:
 

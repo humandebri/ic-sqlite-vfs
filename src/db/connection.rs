@@ -241,8 +241,7 @@ impl Connection {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut statement = self.prepare(sql)?;
-        statement.query_one(values, f)
+        self.prepare(sql)?.query_one(values, f)
     }
 
     pub fn query_one_named<T, F>(
@@ -254,13 +253,10 @@ impl Connection {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut statement = self.prepare(sql)?;
-        statement.query_one_named(values, f)
+        self.prepare(sql)?.query_one_named(values, f)
     }
 
-    /// Runs a single-row query.
-    ///
-    /// This is a `rusqlite`-style alias for [`Connection::query_one`].
+    /// Runs a single-row query (`rusqlite`-style alias for [`Connection::query_one`]).
     pub fn query_row<T, F>(&self, sql: &str, values: &[&dyn ToSql], f: F) -> Result<T, DbError>
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
@@ -268,9 +264,7 @@ impl Connection {
         self.query_one(sql, values, f)
     }
 
-    /// Runs a single-row query with named parameters.
-    ///
-    /// This is a `rusqlite`-style alias for [`Connection::query_one_named`].
+    /// Runs a single-row query with named parameters (`rusqlite`-style alias).
     pub fn query_row_named<T, F>(
         &self,
         sql: &str,
@@ -292,8 +286,7 @@ impl Connection {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut statement = self.prepare(sql)?;
-        statement.query_optional(values, f)
+        self.prepare(sql)?.query_optional(values, f)
     }
 
     pub fn query_optional_named<T, F>(
@@ -305,16 +298,14 @@ impl Connection {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut statement = self.prepare(sql)?;
-        statement.query_optional_named(values, f)
+        self.prepare(sql)?.query_optional_named(values, f)
     }
 
     pub fn query_all<T, F>(&self, sql: &str, values: &[&dyn ToSql], f: F) -> Result<Vec<T>, DbError>
     where
         F: FnMut(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut statement = self.prepare(sql)?;
-        statement.query_all(values, f)
+        self.prepare(sql)?.query_all(values, f)
     }
 
     pub fn query_all_named<T, F>(
@@ -326,15 +317,10 @@ impl Connection {
     where
         F: FnMut(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut statement = self.prepare(sql)?;
-        statement.query_all_named(values, f)
+        self.prepare(sql)?.query_all_named(values, f)
     }
 
-    /// Maps all rows into a `Vec<T>`.
-    ///
-    /// Unlike `rusqlite::Statement::query_map`, this returns a collected
-    /// `Vec<T>`, not an iterator. That keeps the prepared statement lifetime
-    /// inside one synchronous canister message.
+    /// Maps all rows into a collected `Vec<T>`.
     pub fn query_map<T, F>(&self, sql: &str, values: &[&dyn ToSql], f: F) -> Result<Vec<T>, DbError>
     where
         F: FnMut(&Row<'_>) -> Result<T, DbError>,
@@ -342,11 +328,7 @@ impl Connection {
         self.query_all(sql, values, f)
     }
 
-    /// Maps all rows into a `Vec<T>` using named parameters.
-    ///
-    /// Unlike `rusqlite::Statement::query_map`, this returns a collected
-    /// `Vec<T>`, not an iterator. That keeps the prepared statement lifetime
-    /// inside one synchronous canister message.
+    /// Maps all rows into a collected `Vec<T>` using named parameters.
     pub fn query_map_named<T, F>(
         &self,
         sql: &str,
@@ -364,11 +346,7 @@ impl Connection {
             .map(|value| value.unwrap_or(0) != 0)
     }
 
-    pub fn query_scalar<T: FromColumn>(
-        &self,
-        sql: &str,
-        values: &[&dyn ToSql],
-    ) -> Result<T, DbError> {
+    pub fn query_scalar<T: FromColumn>(&self, sql: &str, values: &[&dyn ToSql]) -> Result<T, DbError> {
         self.query_one(sql, values, |row| row.get(0))
     }
 
@@ -393,24 +371,15 @@ impl Connection {
         sql: &str,
         value: &str,
     ) -> Result<Option<String>, DbError> {
-        let mut statement = self.prepare_cached(sql)?;
-        statement.query_optional_string_text_borrowed(value)
+        self.prepare_cached(sql)?.query_optional_string_text_borrowed(value)
     }
 
     #[doc(hidden)]
-    /// Runs a cached borrowed-TEXT query and sums column 0 byte lengths.
-    ///
-    /// The statement helper clears borrowed bindings before this returns.
-    pub fn query_text_iter_text_len_sum<'value, I>(
-        &self,
-        sql: &str,
-        values: I,
-    ) -> Result<u64, DbError>
+    pub fn query_text_iter_text_len_sum<'value, I>(&self, sql: &str, values: I) -> Result<u64, DbError>
     where
         I: ExactSizeIterator<Item = &'value str>,
     {
-        let mut statement = self.prepare_cached(sql)?;
-        statement.query_text_iter_text_len_sum(values)
+        self.prepare_cached(sql)?.query_text_iter_text_len_sum(values)
     }
 
     pub fn query_optional_scalar_named<T: FromColumn>(

@@ -20,8 +20,25 @@ use std::collections::BTreeMap;
 const CHECKSUM_CHUNK_LEN: u64 = 16 * 1024;
 #[cfg(test)]
 const FAR_PAGE_NO: u64 = 257;
-const FILE_PAGE_OFFSET_CACHE_CAPACITY: usize = 64;
 const FILE_PAGE_DATA_CACHE_CAPACITY: usize = 8;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+const fn fnv1a64_pow(mut base: u64, mut exp: u64) -> u64 {
+    let mut acc = 1_u64;
+    while exp > 0 {
+        if exp & 1 != 0 {
+            acc = acc.wrapping_mul(base);
+        }
+        base = base.wrapping_mul(base);
+        exp >>= 1;
+    }
+    acc
+}
+
+#[inline(always)]
+fn fold_fnv1a64_zeros(hash: u64, count: u64) -> u64 {
+    hash.wrapping_mul(fnv1a64_pow(FNV_PRIME, count))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChecksumRefresh {
@@ -61,58 +78,19 @@ thread_local! {
 
 #[derive(Debug)]
 pub(crate) struct PageOffsetCache {
-    entries: Vec<(u64, u64)>,
     pages: Vec<(u64, Vec<u8>)>,
 }
 
 impl PageOffsetCache {
     pub(crate) fn new() -> Self {
-        Self {
-            entries: Vec::with_capacity(FILE_PAGE_OFFSET_CACHE_CAPACITY),
-            pages: Vec::new(),
-        }
-    }
-
-    fn get(&self, page_no: u64) -> Option<u64> {
-        match self.entries.as_slice() {
-            [] => None,
-            [(cached_page, physical)] => (*cached_page == page_no).then_some(*physical),
-            entries => {
-                for (cached_page, physical) in entries {
-                    if *cached_page == page_no {
-                        return Some(*physical);
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    fn insert(&mut self, page_no: u64, physical: u64) {
-        if self.entries.len() == FILE_PAGE_OFFSET_CACHE_CAPACITY {
-            self.entries.remove(0);
-        }
-        self.entries.push((page_no, physical));
+        Self { pages: Vec::new() }
     }
 
     #[inline(always)]
     fn copy_page_slice(&self, page_no: u64, in_page: usize, dst: &mut [u8]) -> bool {
-        if self.pages.is_empty() {
-            return false;
-        }
-        if self.pages.len() == 1 {
-            let (cached_page, page) = &self.pages[0];
-            if *cached_page == page_no {
-                let end = in_page + dst.len();
-                dst.copy_from_slice(&page[in_page..end]);
-                return true;
-            }
-            return false;
-        }
         for (cached_page, page) in &self.pages {
             if *cached_page == page_no {
-                let end = in_page + dst.len();
-                dst.copy_from_slice(&page[in_page..end]);
+                dst.copy_from_slice(&page[in_page..in_page + dst.len()]);
                 return true;
             }
         }
@@ -142,7 +120,7 @@ pub(crate) fn clear_failpoint() {
 }
 
 pub(crate) fn ensure_current_layout() -> Result<(), StableMemoryError> {
-    let block = Superblock::load()?;
+    let block = Superblock::load_cached()?;
     if block.layout_version == CURRENT_LAYOUT_VERSION {
         return Ok(());
     }
@@ -152,7 +130,7 @@ pub(crate) fn ensure_current_layout() -> Result<(), StableMemoryError> {
 }
 
 pub(crate) fn begin_update() -> Result<u64, StableMemoryError> {
-    let block = Superblock::load()?;
+    let block = Superblock::load_cached()?;
     if block.layout_version != CURRENT_LAYOUT_VERSION {
         return Err(StableMemoryError::UnsupportedLayoutVersion(
             block.layout_version,
@@ -179,6 +157,67 @@ pub(crate) fn commit_update() -> Result<(), StableMemoryError> {
     commit_overlay(overlay, true)
 }
 
+/// Directly applies 1-based full-page deltas in place without allocating an
+/// intermediate heap `Overlay` or cloning page buffers.
+pub(crate) fn apply_page_delta_direct(
+    commit_pages: u32,
+    changed_pages: &[(u32, &[u8])],
+) -> Result<(), StableMemoryError> {
+    reject_during_update()?;
+    let block = Superblock::load_cached()?;
+    if block.layout_version != CURRENT_LAYOUT_VERSION {
+        return Err(StableMemoryError::UnsupportedLayoutVersion(
+            block.layout_version,
+        ));
+    }
+    if block.is_importing() {
+        return Err(StableMemoryError::ImportAlreadyStarted);
+    }
+    let final_page_count = u64::from(commit_pages);
+    let target_size = final_page_count
+        .checked_mul(page_size())
+        .ok_or(StableMemoryError::OffsetOverflow)?;
+    let old_page_count = page_count_for_size(block.db_size)?;
+
+    let mut dirty_page_nos: Vec<u64> = changed_pages
+        .iter()
+        .map(|(pgno, _)| u64::from(*pgno - 1))
+        .collect();
+    dirty_page_nos.sort_unstable();
+    dirty_page_nos.dedup();
+
+    let mut extents = Vec::with_capacity(block.zero_extents().len() + 2);
+    extents.extend_from_slice(block.zero_extents());
+    if final_page_count > old_page_count {
+        extents.push(ZeroExtent {
+            start_page: old_page_count,
+            end_page: final_page_count,
+        });
+    } else if final_page_count < old_page_count {
+        extents.push(ZeroExtent {
+            start_page: final_page_count,
+            end_page: old_page_count,
+        });
+    }
+    normalize_zero_extents_without_limit(&mut extents);
+    let temporary_limit = MAX_ZERO_EXTENTS
+        .checked_add(dirty_page_nos.len())
+        .ok_or(StableMemoryError::ZeroExtentLimitExceeded {
+            limit: MAX_ZERO_EXTENTS,
+        })?;
+    enforce_temporary_zero_extent_limit(&extents, temporary_limit)?;
+    subtract_sorted_pages(&mut extents, dirty_page_nos.iter().copied());
+    enforce_zero_extent_limit(&extents)?;
+
+    let required_end = checked_add(block.db_base_offset, target_size)?;
+    memory::ensure_capacity(required_end)?;
+    for (pgno, data) in changed_pages {
+        let phys = page_physical_offset(&block, u64::from(*pgno - 1))?;
+        memory::write_prechecked_unmetered(phys, data)?;
+    }
+    Superblock::commit_db_image(block.db_base_offset, target_size, extents)
+}
+
 pub(crate) fn read_at(offset: u64, dst: &mut [u8]) -> Result<bool, StableMemoryError> {
     if let Some(result) = overlay::read_at(offset, dst) {
         return result;
@@ -190,8 +229,8 @@ pub(crate) fn read_base_at(offset: u64, dst: &mut [u8]) -> Result<bool, StableMe
     if dst.is_empty() {
         return Ok(true);
     }
-    let block = Superblock::load()?;
-    read_base_at_with_block(&block, offset, dst)
+    let block = Superblock::load_cached()?;
+    read_base_at_inner(&block, offset, dst, None)
 }
 
 pub(crate) fn read_base_at_with_block(
@@ -199,23 +238,7 @@ pub(crate) fn read_base_at_with_block(
     offset: u64,
     dst: &mut [u8],
 ) -> Result<bool, StableMemoryError> {
-    if dst.is_empty() {
-        return Ok(true);
-    }
-    if offset >= block.db_size {
-        dst.fill(0);
-        return Ok(false);
-    }
-    let requested = u64::try_from(dst.len()).map_err(|_| StableMemoryError::OffsetOverflow)?;
-    if requested <= block.db_size - offset {
-        read_logical_range(block, offset, dst)?;
-        return Ok(true);
-    }
-    let copied = requested.min(block.db_size - offset);
-    let copied_len = usize::try_from(copied).map_err(|_| StableMemoryError::OffsetOverflow)?;
-    read_logical_range(block, offset, &mut dst[..copied_len])?;
-    dst[copied_len..].fill(0);
-    Ok(copied == requested)
+    read_base_at_inner(block, offset, dst, None)
 }
 
 #[inline(always)]
@@ -225,6 +248,16 @@ pub(crate) fn read_base_at_with_page_cache(
     dst: &mut [u8],
     page_offsets: &mut PageOffsetCache,
 ) -> Result<bool, StableMemoryError> {
+    read_base_at_inner(block, offset, dst, Some(page_offsets))
+}
+
+#[inline(always)]
+fn read_base_at_inner(
+    block: &Superblock,
+    offset: u64,
+    dst: &mut [u8],
+    page_offsets: Option<&mut PageOffsetCache>,
+) -> Result<bool, StableMemoryError> {
     if dst.is_empty() {
         return Ok(true);
     }
@@ -233,15 +266,15 @@ pub(crate) fn read_base_at_with_page_cache(
         return Ok(false);
     }
     let requested = u64::try_from(dst.len()).map_err(|_| StableMemoryError::OffsetOverflow)?;
-    if requested <= block.db_size - offset {
-        read_logical_range_with_page_cache(block, offset, dst, page_offsets)?;
+    let available = block.db_size - offset;
+    if requested <= available {
+        read_logical_range_inner(block, offset, dst, page_offsets)?;
         return Ok(true);
     }
-    let copied = requested.min(block.db_size - offset);
-    let copied_len = usize::try_from(copied).map_err(|_| StableMemoryError::OffsetOverflow)?;
-    read_logical_range_with_page_cache(block, offset, &mut dst[..copied_len], page_offsets)?;
+    let copied_len = usize::try_from(available).map_err(|_| StableMemoryError::OffsetOverflow)?;
+    read_logical_range_inner(block, offset, &mut dst[..copied_len], page_offsets)?;
     dst[copied_len..].fill(0);
-    Ok(copied == requested)
+    Ok(false)
 }
 
 pub(crate) fn read_base_page(page_no: u64) -> Result<Vec<u8>, StableMemoryError> {
@@ -439,16 +472,8 @@ pub fn refresh_checksum_chunk(max_bytes: u64) -> Result<ChecksumRefresh, StableM
 
     let start = block.checksum_refresh_offset;
     let end = block.db_size.min(start.saturating_add(max_bytes));
-    let mut offset = start;
-    let mut hash = block.checksum_refresh_hash;
-    while offset < end {
-        let len = (end - offset).min(CHECKSUM_CHUNK_LEN);
-        let copied_len = usize::try_from(len).map_err(|_| StableMemoryError::OffsetOverflow)?;
-        let mut bytes = vec![0_u8; copied_len];
-        read_logical_range(&block, offset, &mut bytes)?;
-        hash = fold_fnv1a64(hash, &bytes);
-        offset += len;
-    }
+    let hash = fold_logical_fnv1a64(&block, block.checksum_refresh_hash, start, end)?;
+    let offset = end;
 
     block.checksum_refresh_offset = offset;
     block.checksum_refresh_hash = hash;
@@ -540,7 +565,7 @@ fn commit_overlay_in_place(
     let zero_extents = zero_extents_after_commit(block, &overlay, final_page_count)?;
 
     let mut required_end = checked_add(block.db_base_offset, overlay_size)?;
-    for (page_no, _) in dirty_pages {
+    for page_no in dirty_pages.keys() {
         if *page_no >= final_page_count {
             continue;
         }
@@ -694,42 +719,88 @@ fn zero_extents_after_commit(
     overlay: &Overlay,
     final_page_count: u64,
 ) -> Result<Vec<ZeroExtent>, StableMemoryError> {
-    let mut extents = block.zero_extents().to_vec();
+    let mut extents = Vec::with_capacity(block.zero_extents().len() + overlay.zero_extents().len() + 2);
+    extents.extend_from_slice(block.zero_extents());
     let old_page_count = page_count_for_size(block.db_size)?;
-    let dirty_page_slack = overlay
-        .dirty_pages()
-        .iter()
-        .filter(|(page_no, _)| *page_no < final_page_count)
-        .count();
+    let dirty_pages = overlay.dirty_pages();
+    let dirty_page_slack = dirty_pages.range(..final_page_count).count();
     let temporary_limit = MAX_ZERO_EXTENTS.checked_add(dirty_page_slack).ok_or(
         StableMemoryError::ZeroExtentLimitExceeded {
             limit: MAX_ZERO_EXTENTS,
         },
     )?;
-    // A commit can temporarily exceed MAX_ZERO_EXTENTS while combining growth,
-    // truncate masks, and dirty-page materialization. Bound that temporary
-    // slack to pages that can actually remove zero-mask metadata later.
     if overlay.size() > block.db_size {
         let first_new_page = page_count_for_size(block.db_size)?;
-        add_zero_extent_without_limit(&mut extents, first_new_page, final_page_count);
-        enforce_temporary_zero_extent_limit(&extents, temporary_limit)?;
+        if first_new_page < final_page_count {
+            extents.push(ZeroExtent {
+                start_page: first_new_page,
+                end_page: final_page_count,
+            });
+        }
     }
     if overlay.size() < block.db_size {
         let first_zero_page = page_count_for_size(overlay.size())?;
-        add_zero_extent_without_limit(&mut extents, first_zero_page, old_page_count);
-        enforce_temporary_zero_extent_limit(&extents, temporary_limit)?;
-    }
-    for extent in overlay.zero_extents() {
-        add_zero_extent_without_limit(&mut extents, extent.start_page, extent.end_page);
-        enforce_temporary_zero_extent_limit(&extents, temporary_limit)?;
-    }
-    for (page_no, _) in overlay.dirty_pages() {
-        if *page_no < final_page_count {
-            subtract_zero_extent_without_limit(&mut extents, *page_no, page_no.saturating_add(1));
+        if first_zero_page < old_page_count {
+            extents.push(ZeroExtent {
+                start_page: first_zero_page,
+                end_page: old_page_count,
+            });
         }
+    }
+    extents.extend_from_slice(overlay.zero_extents());
+    normalize_zero_extents_without_limit(&mut extents);
+    enforce_temporary_zero_extent_limit(&extents, temporary_limit)?;
+
+    // Single O(D + Z) two-pointer subtraction over sorted dirty pages and sorted disjoint extents.
+    if !extents.is_empty() && dirty_page_slack > 0 {
+        subtract_sorted_pages(
+            &mut extents,
+            dirty_pages.range(..final_page_count).map(|(&p, _)| p),
+        );
     }
     enforce_zero_extent_limit(&extents)?;
     Ok(extents)
+}
+
+fn subtract_sorted_pages(extents: &mut Vec<ZeroExtent>, pages: impl Iterator<Item = u64>) {
+    if extents.is_empty() {
+        return;
+    }
+    let mut dirty_iter = pages.peekable();
+    if dirty_iter.peek().is_none() {
+        return;
+    }
+    let mut next = Vec::with_capacity(extents.len());
+    for extent in extents.drain(..) {
+        let mut cur_start = extent.start_page;
+        let cur_end = extent.end_page;
+        while let Some(&p) = dirty_iter.peek() {
+            if p < cur_start {
+                dirty_iter.next();
+            } else if p < cur_end {
+                dirty_iter.next();
+                if cur_start < p {
+                    next.push(ZeroExtent {
+                        start_page: cur_start,
+                        end_page: p,
+                    });
+                }
+                cur_start = p.saturating_add(1);
+                if cur_start >= cur_end {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if cur_start < cur_end {
+            next.push(ZeroExtent {
+                start_page: cur_start,
+                end_page: cur_end,
+            });
+        }
+    }
+    *extents = next;
 }
 
 fn enforce_temporary_zero_extent_limit(
@@ -750,25 +821,13 @@ fn add_zero_extent(
     start_page: u64,
     end_page: u64,
 ) -> Result<(), StableMemoryError> {
-    if start_page >= end_page {
-        return Ok(());
+    if start_page < end_page {
+        extents.push(ZeroExtent {
+            start_page,
+            end_page,
+        });
     }
-    extents.push(ZeroExtent {
-        start_page,
-        end_page,
-    });
     normalize_zero_extents(extents)
-}
-
-fn add_zero_extent_without_limit(extents: &mut Vec<ZeroExtent>, start_page: u64, end_page: u64) {
-    if start_page >= end_page {
-        return;
-    }
-    extents.push(ZeroExtent {
-        start_page,
-        end_page,
-    });
-    normalize_zero_extents_without_limit(extents);
 }
 
 #[cfg(test)]
@@ -801,37 +860,6 @@ fn subtract_zero_extent(
     }
     *extents = next;
     normalize_zero_extents(extents)
-}
-
-fn subtract_zero_extent_without_limit(
-    extents: &mut Vec<ZeroExtent>,
-    start_page: u64,
-    end_page: u64,
-) {
-    if start_page >= end_page || extents.is_empty() {
-        return;
-    }
-    let mut next = Vec::with_capacity(extents.len() + 1);
-    for extent in extents.iter() {
-        if end_page <= extent.start_page || start_page >= extent.end_page {
-            next.push(extent.clone());
-            continue;
-        }
-        if extent.start_page < start_page {
-            next.push(ZeroExtent {
-                start_page: extent.start_page,
-                end_page: start_page,
-            });
-        }
-        if end_page < extent.end_page {
-            next.push(ZeroExtent {
-                start_page: end_page,
-                end_page: extent.end_page,
-            });
-        }
-    }
-    *extents = next;
-    normalize_zero_extents_without_limit(extents);
 }
 
 #[cfg(test)]
@@ -878,46 +906,22 @@ fn read_logical_range(
     offset: u64,
     dst: &mut [u8],
 ) -> Result<(), StableMemoryError> {
-    if dst.is_empty() {
-        return Ok(());
-    }
-    let in_page =
-        usize::try_from(offset % page_size()).map_err(|_| StableMemoryError::OffsetOverflow)?;
-    if dst.len() <= page_len() - in_page {
-        return read_logical_page_slice(block, offset / page_size(), in_page, dst);
-    }
-
-    let mut copied_total = 0_usize;
-    while copied_total < dst.len() {
-        let absolute = checked_add(
-            offset,
-            u64::try_from(copied_total).map_err(|_| StableMemoryError::OffsetOverflow)?,
-        )?;
-        let page_no = absolute / page_size();
-        let in_page = usize::try_from(absolute % page_size())
-            .map_err(|_| StableMemoryError::OffsetOverflow)?;
-        let copied = (page_len() - in_page).min(dst.len() - copied_total);
-        read_logical_page_slice(
-            block,
-            page_no,
-            in_page,
-            &mut dst[copied_total..copied_total + copied],
-        )?;
-        copied_total += copied;
-    }
-    Ok(())
+    read_logical_range_inner(block, offset, dst, None)
 }
 
-fn read_logical_range_with_page_cache(
+#[inline(always)]
+fn read_logical_range_inner(
     block: &Superblock,
     offset: u64,
     dst: &mut [u8],
-    page_offsets: &mut PageOffsetCache,
+    mut page_offsets: Option<&mut PageOffsetCache>,
 ) -> Result<(), StableMemoryError> {
-    let in_page =
-        usize::try_from(offset % page_size()).map_err(|_| StableMemoryError::OffsetOverflow)?;
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let in_page = (offset % page_size()) as usize;
     if dst.len() <= page_len() - in_page {
-        return read_logical_page_slice_with_page_cache(
+        return read_logical_page_slice_inner(
             block,
             offset / page_size(),
             in_page,
@@ -925,7 +929,6 @@ fn read_logical_range_with_page_cache(
             page_offsets,
         );
     }
-
     let mut copied_total = 0_usize;
     while copied_total < dst.len() {
         let absolute = checked_add(
@@ -933,116 +936,76 @@ fn read_logical_range_with_page_cache(
             u64::try_from(copied_total).map_err(|_| StableMemoryError::OffsetOverflow)?,
         )?;
         let page_no = absolute / page_size();
-        let in_page = usize::try_from(absolute % page_size())
-            .map_err(|_| StableMemoryError::OffsetOverflow)?;
+        let in_page = (absolute % page_size()) as usize;
         let copied = (page_len() - in_page).min(dst.len() - copied_total);
-        read_logical_page_slice_with_page_cache(
+        read_logical_page_slice_inner(
             block,
             page_no,
             in_page,
             &mut dst[copied_total..copied_total + copied],
-            page_offsets,
+            page_offsets.as_deref_mut(),
         )?;
         copied_total += copied;
     }
     Ok(())
 }
 
-fn read_logical_page_slice(
+#[inline(always)]
+fn read_logical_page_slice_inner(
     block: &Superblock,
     page_no: u64,
     in_page: usize,
     dst: &mut [u8],
+    page_offsets: Option<&mut PageOffsetCache>,
 ) -> Result<(), StableMemoryError> {
     if page_is_zero_masked(block, page_no) {
         dst.fill(0);
         return Ok(());
+    }
+    if let Some(cache) = &page_offsets {
+        if dst.len() < page_len() && cache.copy_page_slice(page_no, in_page, dst) {
+            return Ok(());
+        }
     }
     let physical = page_offset_for(block, page_no)?;
     if physical == 0 {
         dst.fill(0);
         return Ok(());
     }
-    let stable_offset = checked_add(
-        physical,
-        u64::try_from(in_page).map_err(|_| StableMemoryError::OffsetOverflow)?,
-    )?;
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_stable_data_read(dst.len());
+    if let Some(cache) = page_offsets {
+        if dst.len() < page_len() {
+            let mut page = zero_page();
+            record_stable_data_read(page.len());
+            memory::read_preallocated(physical, &mut page)?;
+            dst.copy_from_slice(&page[in_page..in_page + dst.len()]);
+            cache.insert_page(page_no, page);
+            return Ok(());
+        }
+    }
+    let stable_offset = checked_add(physical, in_page as u64)?;
+    record_stable_data_read(dst.len());
     memory::read_preallocated(stable_offset, dst)
 }
 
 #[inline(always)]
-fn read_logical_page_slice_with_page_cache(
-    block: &Superblock,
-    page_no: u64,
-    in_page: usize,
-    dst: &mut [u8],
-    page_offsets: &mut PageOffsetCache,
-) -> Result<(), StableMemoryError> {
-    if page_is_zero_masked(block, page_no) {
-        dst.fill(0);
-        return Ok(());
-    }
-    if dst.len() < page_len() && page_offsets.copy_page_slice(page_no, in_page, dst) {
-        return Ok(());
-    }
-    let physical = match page_offsets.get(page_no) {
-        Some(physical) => physical,
-        None => {
-            let physical = page_offset_for(block, page_no)?;
-            page_offsets.insert(page_no, physical);
-            physical
-        }
-    };
-    if physical == 0 {
-        dst.fill(0);
-        return Ok(());
-    }
-    if in_page == 0 && dst.len() == page_len() {
-        #[cfg(any(
-            test,
-            debug_assertions,
-            feature = "bench-profile",
-            feature = "query-metrics"
-        ))]
-        crate::read_metrics::record_stable_data_read(dst.len());
-        return memory::read_preallocated(physical, dst);
-    }
-    if dst.len() < page_len() {
-        let mut page = zero_page();
-        #[cfg(any(
-            test,
-            debug_assertions,
-            feature = "bench-profile",
-            feature = "query-metrics"
-        ))]
-        crate::read_metrics::record_stable_data_read(page.len());
-        memory::read_preallocated(physical, &mut page)?;
-        let end = in_page + dst.len();
-        dst.copy_from_slice(&page[in_page..end]);
-        page_offsets.insert_page(page_no, page);
-        return Ok(());
-    }
-    let stable_offset = checked_add(
-        physical,
-        u64::try_from(in_page).map_err(|_| StableMemoryError::OffsetOverflow)?,
-    )?;
+fn record_stable_data_read(len: usize) {
     #[cfg(any(
         test,
         debug_assertions,
         feature = "bench-profile",
         feature = "query-metrics"
     ))]
-    crate::read_metrics::record_stable_data_read(dst.len());
-    memory::read_preallocated(stable_offset, dst)
+    crate::read_metrics::record_stable_data_read(len);
+    #[cfg(not(any(
+        test,
+        debug_assertions,
+        feature = "bench-profile",
+        feature = "query-metrics"
+    )))]
+    let _ = len;
 }
 
+#[inline(always)]
 fn page_offset_for(block: &Superblock, page_no: u64) -> Result<u64, StableMemoryError> {
     if page_no >= active_page_count(block)? {
         return Ok(0);
@@ -1050,11 +1013,39 @@ fn page_offset_for(block: &Superblock, page_no: u64) -> Result<u64, StableMemory
     page_physical_offset(block, page_no)
 }
 
+#[inline(always)]
 fn page_is_zero_masked(block: &Superblock, page_no: u64) -> bool {
-    block
-        .zero_extents()
-        .iter()
-        .any(|extent| page_no >= extent.start_page && page_no < extent.end_page)
+    let extents = block.zero_extents();
+    if extents.is_empty() {
+        return false;
+    }
+    extents
+        .binary_search_by(|extent| {
+            if page_no < extent.start_page {
+                std::cmp::Ordering::Greater
+            } else if page_no >= extent.end_page {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+fn find_zero_extent_containing(block: &Superblock, page_no: u64) -> Option<&ZeroExtent> {
+    let extents = block.zero_extents();
+    let idx = extents
+        .binary_search_by(|extent| {
+            if page_no < extent.start_page {
+                std::cmp::Ordering::Greater
+            } else if page_no >= extent.end_page {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .ok()?;
+    Some(&extents[idx])
 }
 
 fn page_physical_offset(block: &Superblock, page_no: u64) -> Result<u64, StableMemoryError> {
@@ -1067,15 +1058,36 @@ fn page_physical_offset(block: &Superblock, page_no: u64) -> Result<u64, StableM
 }
 
 fn checksum_logical_range(block: &Superblock, len: u64) -> Result<u64, StableMemoryError> {
-    let mut offset = 0_u64;
-    let mut hash = fnv1a64(&[]);
-    while offset < len {
-        let chunk_len = (len - offset).min(CHECKSUM_CHUNK_LEN);
-        let copied_len =
-            usize::try_from(chunk_len).map_err(|_| StableMemoryError::OffsetOverflow)?;
-        let mut bytes = vec![0_u8; copied_len];
-        read_logical_range(block, offset, &mut bytes)?;
-        hash = fold_fnv1a64(hash, &bytes);
+    fold_logical_fnv1a64(block, fnv1a64(&[]), 0, len)
+}
+
+fn fold_logical_fnv1a64(
+    block: &Superblock,
+    mut hash: u64,
+    start: u64,
+    end: u64,
+) -> Result<u64, StableMemoryError> {
+    let mut buf = [0_u8; SQLITE_PAGE_SIZE as usize];
+    let mut offset = start;
+    let ps = page_size();
+    while offset < end {
+        let page_no = offset / ps;
+        if let Some(extent) = find_zero_extent_containing(block, page_no) {
+            // Fast O(log(span)) FNV-1a zero folding across the entire zero-masked extent!
+            let extent_end_bytes = extent
+                .end_page
+                .saturating_mul(ps)
+                .min(end);
+            let span = extent_end_bytes - offset;
+            hash = fold_fnv1a64_zeros(hash, span);
+            offset = extent_end_bytes;
+            continue;
+        }
+        let in_page = offset % ps;
+        let chunk_len = (end - offset).min(ps - in_page);
+        let slice = &mut buf[..chunk_len as usize];
+        read_logical_page_slice_inner(block, page_no, in_page as usize, slice, None)?;
+        hash = fold_fnv1a64(hash, slice);
         offset += chunk_len;
     }
     Ok(hash)
@@ -1083,15 +1095,14 @@ fn checksum_logical_range(block: &Superblock, len: u64) -> Result<u64, StableMem
 
 #[allow(dead_code)]
 fn checksum_physical_range(base_offset: u64, len: u64) -> Result<u64, StableMemoryError> {
+    let mut buf = [0_u8; CHECKSUM_CHUNK_LEN as usize];
     let mut offset = 0_u64;
     let mut hash = fnv1a64(&[]);
     while offset < len {
         let chunk_len = (len - offset).min(CHECKSUM_CHUNK_LEN);
-        let copied_len =
-            usize::try_from(chunk_len).map_err(|_| StableMemoryError::OffsetOverflow)?;
-        let mut bytes = vec![0_u8; copied_len];
-        memory::read_preallocated(checked_add(base_offset, offset)?, &mut bytes)?;
-        hash = fold_fnv1a64(hash, &bytes);
+        let slice = &mut buf[..chunk_len as usize];
+        memory::read_preallocated(checked_add(base_offset, offset)?, slice)?;
+        hash = fold_fnv1a64(hash, slice);
         offset += chunk_len;
     }
     Ok(hash)

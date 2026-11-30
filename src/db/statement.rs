@@ -136,24 +136,47 @@ impl<'connection> Statement<'connection> {
         }
     }
 
-    /// Executes a two-TEXT statement without copying bound text into SQLite.
-    ///
-    /// The text is bound with `SQLITE_STATIC` only for the duration of the
-    /// SQLite step and cleared before this function returns.
     #[inline(always)]
-    pub fn execute_text_text(&mut self, first: &str, second: &str) -> Result<(), DbError> {
-        if let Err(error) = self.reset_and_bind_two_text_borrowed(first, second) {
+    fn execute_borrowed_then_clear(
+        &mut self,
+        bind: impl FnOnce(&mut Self) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        if let Err(error) = bind(self) {
             self.clear_bindings();
             return Err(error);
         }
-        let rc = step(self.raw.as_ptr());
-        let result = match rc {
+        let result = match step(self.raw.as_ptr()) {
             Ok(ffi::SQLITE_DONE) => Ok(()),
             Ok(rc) => Err(sqlite_error(self.db, rc)),
             Err(error) => Err(error),
         };
         self.clear_bindings();
         result
+    }
+
+    #[inline(always)]
+    fn prepare_borrowed_bind(&mut self, expected_params: usize) -> Result<(), DbError> {
+        if self.parameter_count != expected_params {
+            return Err(DbError::ParameterCountMismatch {
+                expected: self.parameter_count,
+                actual: expected_params,
+            });
+        }
+        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
+        if reset_rc != ffi::SQLITE_OK {
+            return Err(sqlite_error(self.db, reset_rc));
+        }
+        Ok(())
+    }
+
+    /// Executes a two-TEXT statement without copying bound text into SQLite.
+    #[inline(always)]
+    pub fn execute_text_text(&mut self, first: &str, second: &str) -> Result<(), DbError> {
+        self.execute_borrowed_then_clear(|s| {
+            s.prepare_borrowed_bind(2)?;
+            bind_text_static(s.raw.as_ptr(), 1, first)?;
+            bind_text_static(s.raw.as_ptr(), 2, second)
+        })
     }
 
     #[cfg(feature = "bench-profile")]
@@ -164,18 +187,19 @@ impl<'connection> Statement<'connection> {
         second: &str,
     ) -> Result<ExecuteTextTextProfile, DbError> {
         let mut profile = ExecuteTextTextProfile::default();
-
         let start = instruction_counter();
-        if let Err(error) = self.reset_and_bind_two_text_borrowed(first, second) {
+        if let Err(error) = (|| {
+            self.prepare_borrowed_bind(2)?;
+            bind_text_static(self.raw.as_ptr(), 1, first)?;
+            bind_text_static(self.raw.as_ptr(), 2, second)
+        })() {
             self.clear_bindings();
             return Err(error);
         }
         profile.reset_bind = instruction_counter().saturating_sub(start);
-
         let start = instruction_counter();
         let rc = step(self.raw.as_ptr());
         profile.step = instruction_counter().saturating_sub(start);
-
         let result = match rc {
             Ok(ffi::SQLITE_DONE) => Ok(profile),
             Ok(rc) => Err(sqlite_error(self.db, rc)),
@@ -186,49 +210,26 @@ impl<'connection> Statement<'connection> {
     }
 
     /// Executes an INTEGER/TEXT statement without copying bound text into SQLite.
-    ///
-    /// The text is bound with `SQLITE_STATIC` only for the duration of the
-    /// SQLite step and cleared before this function returns.
     #[inline(always)]
     pub fn execute_i64_text(&mut self, first: i64, second: &str) -> Result<(), DbError> {
-        if let Err(error) = self.reset_and_bind_i64_text_borrowed(first, second) {
-            self.clear_bindings();
-            return Err(error);
-        }
-        let rc = step(self.raw.as_ptr());
-        let result = match rc {
-            Ok(ffi::SQLITE_DONE) => Ok(()),
-            Ok(rc) => Err(sqlite_error(self.db, rc)),
-            Err(error) => Err(error),
-        };
-        self.clear_bindings();
-        result
+        self.execute_borrowed_then_clear(|s| {
+            s.prepare_borrowed_bind(2)?;
+            bind_i64(s.raw.as_ptr(), 1, first)?;
+            bind_text_static(s.raw.as_ptr(), 2, second)
+        })
     }
 
     /// Executes an INTEGER/BLOB statement without copying bound bytes into SQLite.
-    ///
-    /// The blob is bound with `SQLITE_STATIC` only for the duration of the
-    /// SQLite step and cleared before this function returns.
     #[inline(always)]
     pub fn execute_i64_blob(&mut self, first: i64, second: &[u8]) -> Result<(), DbError> {
-        if let Err(error) = self.reset_and_bind_i64_blob_borrowed(first, second) {
-            self.clear_bindings();
-            return Err(error);
-        }
-        let rc = step(self.raw.as_ptr());
-        let result = match rc {
-            Ok(ffi::SQLITE_DONE) => Ok(()),
-            Ok(rc) => Err(sqlite_error(self.db, rc)),
-            Err(error) => Err(error),
-        };
-        self.clear_bindings();
-        result
+        self.execute_borrowed_then_clear(|s| {
+            s.prepare_borrowed_bind(2)?;
+            bind_i64(s.raw.as_ptr(), 1, first)?;
+            bind_blob_static(s.raw.as_ptr(), 2, second)
+        })
     }
 
     /// Executes an INTEGER/INTEGER/TEXT statement without copying bound text into SQLite.
-    ///
-    /// The text is bound with `SQLITE_STATIC` only for the duration of the
-    /// SQLite step and cleared before this function returns.
     #[inline(always)]
     pub fn execute_i64_i64_text(
         &mut self,
@@ -236,18 +237,12 @@ impl<'connection> Statement<'connection> {
         second: i64,
         third: &str,
     ) -> Result<(), DbError> {
-        if let Err(error) = self.reset_and_bind_i64_i64_text_borrowed(first, second, third) {
-            self.clear_bindings();
-            return Err(error);
-        }
-        let rc = step(self.raw.as_ptr());
-        let result = match rc {
-            Ok(ffi::SQLITE_DONE) => Ok(()),
-            Ok(rc) => Err(sqlite_error(self.db, rc)),
-            Err(error) => Err(error),
-        };
-        self.clear_bindings();
-        result
+        self.execute_borrowed_then_clear(|s| {
+            s.prepare_borrowed_bind(3)?;
+            bind_i64(s.raw.as_ptr(), 1, first)?;
+            bind_i64(s.raw.as_ptr(), 2, second)?;
+            bind_text_static(s.raw.as_ptr(), 3, third)
+        })
     }
 
     pub fn query<'statement>(
@@ -454,11 +449,7 @@ impl<'connection> Statement<'connection> {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut rows = self.query(values)?;
-        match rows.next_row()? {
-            Some(row) => f(&row),
-            None => Err(DbError::NotFound),
-        }
+        self.query_optional(values, f)?.ok_or(DbError::NotFound)
     }
 
     pub fn query_one_named<T, F>(
@@ -469,11 +460,7 @@ impl<'connection> Statement<'connection> {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut rows = self.query_named(values)?;
-        match rows.next_row()? {
-            Some(row) => f(&row),
-            None => Err(DbError::NotFound),
-        }
+        self.query_optional_named(values, f)?.ok_or(DbError::NotFound)
     }
 
     pub fn query_optional<T, F>(
@@ -484,11 +471,7 @@ impl<'connection> Statement<'connection> {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut rows = self.query(values)?;
-        match rows.next_row()? {
-            Some(row) => f(&row).map(Some),
-            None => Ok(None),
-        }
+        self.query(values)?.next_row()?.as_ref().map(f).transpose()
     }
 
     pub fn query_optional_named<T, F>(
@@ -499,39 +482,29 @@ impl<'connection> Statement<'connection> {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut rows = self.query_named(values)?;
-        match rows.next_row()? {
-            Some(row) => f(&row).map(Some),
-            None => Ok(None),
-        }
+        self.query_named(values)?
+            .next_row()?
+            .as_ref()
+            .map(f)
+            .transpose()
     }
 
-    pub fn query_all<T, F>(&mut self, values: &[&dyn ToSql], mut f: F) -> Result<Vec<T>, DbError>
+    pub fn query_all<T, F>(&mut self, values: &[&dyn ToSql], f: F) -> Result<Vec<T>, DbError>
     where
         F: FnMut(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut rows = self.query(values)?;
-        let mut output = Vec::new();
-        while let Some(row) = rows.next_row()? {
-            output.push(f(&row)?);
-        }
-        Ok(output)
+        collect_rows(self.query(values)?, f)
     }
 
     pub fn query_all_named<T, F>(
         &mut self,
         values: &[(&str, &dyn ToSql)],
-        mut f: F,
+        f: F,
     ) -> Result<Vec<T>, DbError>
     where
         F: FnMut(&Row<'_>) -> Result<T, DbError>,
     {
-        let mut rows = self.query_named(values)?;
-        let mut output = Vec::new();
-        while let Some(row) = rows.next_row()? {
-            output.push(f(&row)?);
-        }
-        Ok(output)
+        collect_rows(self.query_named(values)?, f)
     }
 
     pub fn query_scalar<T: FromColumn>(&mut self, values: &[&dyn ToSql]) -> Result<T, DbError> {
@@ -561,19 +534,7 @@ impl<'connection> Statement<'connection> {
         &mut self,
         value: &str,
     ) -> Result<Option<String>, DbError> {
-        if let Err(error) = self.reset_and_bind_single_text_borrowed(value) {
-            self.clear_bindings();
-            return Err(error);
-        }
-        let rc = step(self.raw.as_ptr());
-        let result = match rc {
-            Ok(ffi::SQLITE_ROW) => read_string_column_zero(self.raw.as_ptr()).map(Some),
-            Ok(ffi::SQLITE_DONE) => Ok(None),
-            Ok(rc) => Err(sqlite_error(self.db, rc)),
-            Err(error) => Err(error),
-        };
-        self.clear_bindings();
-        result
+        self.query_single_text_borrowed(value, read_string_column_zero)
     }
 
     #[inline(always)]
@@ -589,13 +550,21 @@ impl<'connection> Statement<'connection> {
         &mut self,
         value: &str,
     ) -> Result<Option<usize>, DbError> {
+        self.query_single_text_borrowed(value, |s| Ok(read_string_column_zero_len(s)))
+    }
+
+    #[inline(always)]
+    fn query_single_text_borrowed<T>(
+        &mut self,
+        value: &str,
+        read_col: impl FnOnce(*mut ffi::sqlite3_stmt) -> Result<T, DbError>,
+    ) -> Result<Option<T>, DbError> {
         if let Err(error) = self.reset_and_bind_single_text_borrowed(value) {
             self.clear_bindings();
             return Err(error);
         }
-        let rc = step(self.raw.as_ptr());
-        let result = match rc {
-            Ok(ffi::SQLITE_ROW) => Ok(Some(read_string_column_zero_len(self.raw.as_ptr()))),
+        let result = match step(self.raw.as_ptr()) {
+            Ok(ffi::SQLITE_ROW) => read_col(self.raw.as_ptr()).map(Some),
             Ok(ffi::SQLITE_DONE) => Ok(None),
             Ok(rc) => Err(sqlite_error(self.db, rc)),
             Err(error) => Err(error),
@@ -610,40 +579,7 @@ impl<'connection> Statement<'connection> {
         &mut self,
         value: &str,
     ) -> Result<(Option<String>, QueryOptionalStringTextProfile), DbError> {
-        let mut profile = QueryOptionalStringTextProfile::default();
-
-        let start = instruction_counter();
-        if let Err(error) = self.reset_and_bind_single_text_borrowed(value) {
-            self.clear_bindings();
-            return Err(error);
-        }
-        profile.reset_bind = instruction_counter().saturating_sub(start);
-
-        let start = instruction_counter();
-        let rc = step(self.raw.as_ptr());
-        profile.step = instruction_counter().saturating_sub(start);
-
-        match rc {
-            Ok(ffi::SQLITE_ROW) => {
-                let start = instruction_counter();
-                let value = read_string_column_zero(self.raw.as_ptr()).map(Some);
-                profile.column_read = instruction_counter().saturating_sub(start);
-                self.clear_bindings();
-                value.map(|value| (value, profile))
-            }
-            Ok(ffi::SQLITE_DONE) => {
-                self.clear_bindings();
-                Ok((None, profile))
-            }
-            Ok(rc) => {
-                self.clear_bindings();
-                Err(sqlite_error(self.db, rc))
-            }
-            Err(error) => {
-                self.clear_bindings();
-                Err(error)
-            }
-        }
+        self.query_single_text_profiled(value, read_string_column_zero)
     }
 
     #[cfg(feature = "bench-profile")]
@@ -652,40 +588,38 @@ impl<'connection> Statement<'connection> {
         &mut self,
         value: &str,
     ) -> Result<(Option<usize>, QueryOptionalStringTextProfile), DbError> {
-        let mut profile = QueryOptionalStringTextProfile::default();
+        self.query_single_text_profiled(value, |s| Ok(read_string_column_zero_len(s)))
+    }
 
+    #[cfg(feature = "bench-profile")]
+    fn query_single_text_profiled<T>(
+        &mut self,
+        value: &str,
+        read_col: impl FnOnce(*mut ffi::sqlite3_stmt) -> Result<T, DbError>,
+    ) -> Result<(Option<T>, QueryOptionalStringTextProfile), DbError> {
+        let mut profile = QueryOptionalStringTextProfile::default();
         let start = instruction_counter();
         if let Err(error) = self.reset_and_bind_single_text_borrowed(value) {
             self.clear_bindings();
             return Err(error);
         }
         profile.reset_bind = instruction_counter().saturating_sub(start);
-
         let start = instruction_counter();
         let rc = step(self.raw.as_ptr());
         profile.step = instruction_counter().saturating_sub(start);
-
-        match rc {
+        let result = match rc {
             Ok(ffi::SQLITE_ROW) => {
                 let start = instruction_counter();
-                let value = Some(read_string_column_zero_len(self.raw.as_ptr()));
+                let v = read_col(self.raw.as_ptr()).map(Some);
                 profile.column_read = instruction_counter().saturating_sub(start);
-                self.clear_bindings();
-                Ok((value, profile))
+                v.map(|v| (v, profile))
             }
-            Ok(ffi::SQLITE_DONE) => {
-                self.clear_bindings();
-                Ok((None, profile))
-            }
-            Ok(rc) => {
-                self.clear_bindings();
-                Err(sqlite_error(self.db, rc))
-            }
-            Err(error) => {
-                self.clear_bindings();
-                Err(error)
-            }
-        }
+            Ok(ffi::SQLITE_DONE) => Ok((None, profile)),
+            Ok(rc) => Err(sqlite_error(self.db, rc)),
+            Err(error) => Err(error),
+        };
+        self.clear_bindings();
+        result
     }
 
     pub fn query_optional_scalar_named<T: FromColumn>(
@@ -722,212 +656,28 @@ impl<'connection> Statement<'connection> {
 
     #[inline(always)]
     fn reset_and_bind_single_text_borrowed(&mut self, value: &str) -> Result<(), DbError> {
-        if self.parameter_count != 1 {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual: 1,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
+        self.prepare_borrowed_bind(1)?;
         bind_text_static(self.raw.as_ptr(), 1, value)
     }
 
     #[inline(always)]
     fn reset_and_bind_single_i64(&mut self, value: i64) -> Result<(), DbError> {
-        if self.parameter_count != 1 {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual: 1,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
+        self.prepare_borrowed_bind(1)?;
         bind_i64(self.raw.as_ptr(), 1, value)
-    }
-
-    #[inline(always)]
-    fn reset_and_bind_two_text_borrowed(
-        &mut self,
-        first: &str,
-        second: &str,
-    ) -> Result<(), DbError> {
-        if self.parameter_count != 2 {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual: 2,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
-        let first_len =
-            std::ffi::c_int::try_from(first.len()).map_err(|_| DbError::TextTooLarge)?;
-        let first_rc = unsafe {
-            ffi::sqlite3_bind_text(
-                self.raw.as_ptr(),
-                1,
-                first.as_ptr().cast(),
-                first_len,
-                ffi::SQLITE_STATIC(),
-            )
-        };
-        if first_rc != ffi::SQLITE_OK {
-            return Err(DbError::Sqlite(first_rc, "sqlite bind failed".to_string()));
-        }
-        let second_len =
-            std::ffi::c_int::try_from(second.len()).map_err(|_| DbError::TextTooLarge)?;
-        let second_rc = unsafe {
-            ffi::sqlite3_bind_text(
-                self.raw.as_ptr(),
-                2,
-                second.as_ptr().cast(),
-                second_len,
-                ffi::SQLITE_STATIC(),
-            )
-        };
-        if second_rc == ffi::SQLITE_OK {
-            Ok(())
-        } else {
-            Err(DbError::Sqlite(second_rc, "sqlite bind failed".to_string()))
-        }
     }
 
     fn reset_and_bind_text_iter<'value, I>(&mut self, values: I) -> Result<(), DbError>
     where
         I: ExactSizeIterator<Item = &'value str>,
     {
-        let actual = values.len();
-        if actual != self.parameter_count {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
+        self.prepare_borrowed_bind(values.len())?;
         for (param, value) in (1..).zip(values) {
-            let len = match std::ffi::c_int::try_from(value.len()) {
-                Ok(len) => len,
-                Err(_) => {
-                    self.clear_bindings();
-                    return Err(DbError::TextTooLarge);
-                }
-            };
-            let rc = unsafe {
-                ffi::sqlite3_bind_text(
-                    self.raw.as_ptr(),
-                    param,
-                    value.as_ptr().cast(),
-                    len,
-                    ffi::SQLITE_STATIC(),
-                )
-            };
-            if rc != ffi::SQLITE_OK {
+            if let Err(error) = bind_text_static(self.raw.as_ptr(), param, value) {
                 self.clear_bindings();
-                return Err(DbError::Sqlite(rc, "sqlite bind failed".to_string()));
+                return Err(error);
             }
         }
         Ok(())
-    }
-
-    #[inline(always)]
-    fn reset_and_bind_i64_text_borrowed(
-        &mut self,
-        first: i64,
-        second: &str,
-    ) -> Result<(), DbError> {
-        if self.parameter_count != 2 {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual: 2,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
-        bind_i64(self.raw.as_ptr(), 1, first)?;
-        let second_len =
-            std::ffi::c_int::try_from(second.len()).map_err(|_| DbError::TextTooLarge)?;
-        let second_rc = unsafe {
-            ffi::sqlite3_bind_text(
-                self.raw.as_ptr(),
-                2,
-                second.as_ptr().cast(),
-                second_len,
-                ffi::SQLITE_STATIC(),
-            )
-        };
-        if second_rc == ffi::SQLITE_OK {
-            Ok(())
-        } else {
-            Err(DbError::Sqlite(second_rc, "sqlite bind failed".to_string()))
-        }
-    }
-
-    #[inline(always)]
-    fn reset_and_bind_i64_blob_borrowed(
-        &mut self,
-        first: i64,
-        second: &[u8],
-    ) -> Result<(), DbError> {
-        if self.parameter_count != 2 {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual: 2,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
-        bind_i64(self.raw.as_ptr(), 1, first)?;
-        bind_blob_static(self.raw.as_ptr(), 2, second)
-    }
-
-    #[inline(always)]
-    fn reset_and_bind_i64_i64_text_borrowed(
-        &mut self,
-        first: i64,
-        second: i64,
-        third: &str,
-    ) -> Result<(), DbError> {
-        if self.parameter_count != 3 {
-            return Err(DbError::ParameterCountMismatch {
-                expected: self.parameter_count,
-                actual: 3,
-            });
-        }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
-        }
-        bind_i64(self.raw.as_ptr(), 1, first)?;
-        bind_i64(self.raw.as_ptr(), 2, second)?;
-        let third_len =
-            std::ffi::c_int::try_from(third.len()).map_err(|_| DbError::TextTooLarge)?;
-        let third_rc = unsafe {
-            ffi::sqlite3_bind_text(
-                self.raw.as_ptr(),
-                3,
-                third.as_ptr().cast(),
-                third_len,
-                ffi::SQLITE_STATIC(),
-            )
-        };
-        if third_rc == ffi::SQLITE_OK {
-            Ok(())
-        } else {
-            Err(DbError::Sqlite(third_rc, "sqlite bind failed".to_string()))
-        }
     }
 
     fn clear_bindings(&mut self) {
@@ -947,6 +697,17 @@ impl<'connection> Statement<'connection> {
 
 static EMPTY_BLOB: u8 = 0;
 
+fn collect_rows<T, F>(mut rows: Rows<'_, '_>, mut f: F) -> Result<Vec<T>, DbError>
+where
+    F: FnMut(&Row<'_>) -> Result<T, DbError>,
+{
+    let mut output = Vec::new();
+    while let Some(row) = rows.next_row()? {
+        output.push(f(&row)?);
+    }
+    Ok(output)
+}
+
 #[inline(always)]
 fn read_string_column_zero(statement: *mut ffi::sqlite3_stmt) -> Result<String, DbError> {
     let actual = unsafe { ffi::sqlite3_column_type(statement, 0) };
@@ -954,7 +715,7 @@ fn read_string_column_zero(statement: *mut ffi::sqlite3_stmt) -> Result<String, 
         return Err(DbError::TypeMismatch {
             index: 0,
             expected: "TEXT",
-            actual: sqlite_type_name(actual),
+            actual: crate::db::row::type_name(actual),
         });
     }
     let text = unsafe { ffi::sqlite3_column_text(statement, 0) };
@@ -981,20 +742,9 @@ fn bind_text_static(
     value: &str,
 ) -> Result<(), DbError> {
     let len = std::ffi::c_int::try_from(value.len()).map_err(|_| DbError::TextTooLarge)?;
-    let rc = unsafe {
-        ffi::sqlite3_bind_text(
-            statement,
-            index,
-            value.as_ptr().cast(),
-            len,
-            ffi::SQLITE_STATIC(),
-        )
-    };
-    if rc == ffi::SQLITE_OK {
-        Ok(())
-    } else {
-        Err(DbError::Sqlite(rc, "sqlite bind failed".to_string()))
-    }
+    crate::db::value::bind_result(unsafe {
+        ffi::sqlite3_bind_text(statement, index, value.as_ptr().cast(), len, ffi::SQLITE_STATIC())
+    })
 }
 
 #[inline(always)]
@@ -1009,12 +759,9 @@ fn bind_blob_static(
     } else {
         value.as_ptr().cast::<c_void>()
     };
-    let rc = unsafe { ffi::sqlite3_bind_blob(statement, index, ptr, len, ffi::SQLITE_STATIC()) };
-    if rc == ffi::SQLITE_OK {
-        Ok(())
-    } else {
-        Err(DbError::Sqlite(rc, "sqlite bind failed".to_string()))
-    }
+    crate::db::value::bind_result(unsafe {
+        ffi::sqlite3_bind_blob(statement, index, ptr, len, ffi::SQLITE_STATIC())
+    })
 }
 
 #[inline(always)]
@@ -1023,23 +770,7 @@ fn bind_i64(
     index: std::ffi::c_int,
     value: i64,
 ) -> Result<(), DbError> {
-    let rc = unsafe { ffi::sqlite3_bind_int64(statement, index, value) };
-    if rc == ffi::SQLITE_OK {
-        Ok(())
-    } else {
-        Err(DbError::Sqlite(rc, "sqlite bind failed".to_string()))
-    }
-}
-
-fn sqlite_type_name(code: std::ffi::c_int) -> &'static str {
-    match code {
-        ffi::SQLITE_INTEGER => "INTEGER",
-        ffi::SQLITE_FLOAT => "REAL",
-        ffi::SQLITE_TEXT => "TEXT",
-        ffi::SQLITE_BLOB => "BLOB",
-        ffi::SQLITE_NULL => "NULL",
-        _ => "UNKNOWN",
-    }
+    crate::db::value::bind_result(unsafe { ffi::sqlite3_bind_int64(statement, index, value) })
 }
 
 impl Rows<'_, '_> {

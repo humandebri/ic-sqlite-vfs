@@ -12,11 +12,9 @@ const HEADER: usize = 16;
 
 #[no_mangle]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    let total = match total_size(size) {
-        Some(value) => value,
-        None => return ptr::null_mut(),
+    let Some(layout) = alloc_layout(size) else {
+        return ptr::null_mut();
     };
-    let layout = layout(total);
     let base = alloc(layout);
     if base.is_null() {
         return ptr::null_mut();
@@ -44,10 +42,10 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
     }
     let base = ptr.cast::<u8>().sub(HEADER);
     let size = base.cast::<usize>().read();
-    let Some(total) = total_size(size) else {
+    let Some(layout) = alloc_layout(size) else {
         return;
     };
-    dealloc(base, layout(total));
+    dealloc(base, layout);
 }
 
 #[no_mangle]
@@ -62,13 +60,10 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
 
     let base = ptr.cast::<u8>().sub(HEADER);
     let old_size = base.cast::<usize>().read();
-    let Some(old_total) = total_size(old_size) else {
+    let (Some(old_layout), Some(new_layout)) = (alloc_layout(old_size), alloc_layout(size)) else {
         return ptr::null_mut();
     };
-    let Some(new_total) = total_size(size) else {
-        return ptr::null_mut();
-    };
-    let new_base = alloc::realloc(base, layout(old_total), new_total);
+    let new_base = alloc::realloc(base, old_layout, new_layout.size());
     if new_base.is_null() {
         return ptr::null_mut();
     }
@@ -157,12 +152,9 @@ pub unsafe extern "C" fn strftime(
     0
 }
 
-fn total_size(size: usize) -> Option<usize> {
-    HEADER.checked_add(size)
-}
-
-fn layout(size: usize) -> Layout {
-    Layout::from_size_align(size, ALIGN).expect("valid libc allocation layout")
+fn alloc_layout(size: usize) -> Option<Layout> {
+    let total = HEADER.checked_add(size)?;
+    Layout::from_size_align(total, ALIGN).ok()
 }
 
 unsafe fn compare(left: *const c_char, right: *const c_char, max: Option<usize>) -> c_int {

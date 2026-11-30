@@ -13,6 +13,19 @@ use crate::stable::memory::{self, ContextId};
 use crate::stable::meta::Superblock;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::rc::Rc;
+
+macro_rules! record_metric {
+    ($fn_name:ident $(, $arg:expr)*) => {
+        #[cfg(any(
+            test,
+            debug_assertions,
+            feature = "bench-profile",
+            feature = "query-metrics"
+        ))]
+        crate::read_metrics::$fn_name($($arg),*);
+    };
+}
 
 #[repr(C)]
 pub struct IcStableFile {
@@ -20,7 +33,7 @@ pub struct IcStableFile {
     context: ContextId,
     kind: FileKind,
     read_only: bool,
-    read_snapshot: Option<Superblock>,
+    read_snapshot: Option<Rc<Superblock>>,
     read_page_offsets: stable_blob::PageOffsetCache,
     powersafe_overwrite: bool,
 }
@@ -36,12 +49,10 @@ impl IcStableFile {
         kind: FileKind,
         read_only: bool,
         context: ContextId,
-        read_snapshot: Option<Superblock>,
+        read_snapshot: Option<Rc<Superblock>>,
     ) -> Self {
         Self {
-            base: ffi::sqlite3_file {
-                pMethods: ptr::null(),
-            },
+            base: ffi::sqlite3_file { pMethods: ptr::null() },
             context,
             kind,
             read_only,
@@ -74,11 +85,6 @@ pub static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnfetch: None,
 };
 
-/// # Safety
-///
-/// `p_file` must point to at least `size_of::<IcStableFile>()` bytes allocated
-/// by SQLite for the current `xOpen` call. SQLite owns that memory until
-/// `xClose`, where the embedded `FileKind` is dropped exactly once.
 pub unsafe fn install(
     p_file: *mut ffi::sqlite3_file,
     kind: FileKind,
@@ -101,33 +107,20 @@ unsafe extern "C" fn x_read(
     amount: c_int,
     offset: ffi::sqlite3_int64,
 ) -> c_int {
-    let Some(amount) = checked_amount(amount) else {
-        return ffi::SQLITE_IOERR_READ;
-    };
-    let Some(offset) = checked_offset(offset) else {
+    let (Some(amount), Some(offset)) = (checked_amount(amount), checked_offset(offset)) else {
         return ffi::SQLITE_IOERR_READ;
     };
     let dst = std::slice::from_raw_parts_mut(buf.cast::<u8>(), amount);
     let file = &mut *file.cast::<IcStableFile>();
     if let FileKind::Temp(temp) = &mut file.kind {
-        return if temp.read(offset, dst) {
-            ffi::SQLITE_OK
-        } else {
-            ffi::SQLITE_IOERR_SHORT_READ
-        };
+        return if temp.read(offset, dst) { ffi::SQLITE_OK } else { ffi::SQLITE_IOERR_SHORT_READ };
     }
     memory::with_context(file.context, || {
-        #[cfg(any(
-            test,
-            debug_assertions,
-            feature = "bench-profile",
-            feature = "query-metrics"
-        ))]
-        crate::read_metrics::record_x_read(amount);
+        record_metric!(record_x_read, amount);
         let result = if file.read_only {
             let block = match &file.read_snapshot {
                 Some(block) => block,
-                None => match Superblock::load() {
+                None => match Superblock::load_cached() {
                     Ok(block) => file.read_snapshot.insert(block),
                     Err(error) => {
                         vfs::record_last_error(ffi::SQLITE_IOERR_READ, error.to_string());
@@ -135,26 +128,17 @@ unsafe extern "C" fn x_read(
                     }
                 },
             };
-            stable_blob::read_base_at_with_page_cache(
-                block,
-                offset,
-                dst,
-                &mut file.read_page_offsets,
-            )
+            stable_blob::read_base_at_with_page_cache(block, offset, dst, &mut file.read_page_offsets)
         } else {
             stable_blob::read_at(offset, dst)
         };
-        let complete = match result {
-            Ok(value) => value,
+        match result {
+            Ok(true) => ffi::SQLITE_OK,
+            Ok(false) => ffi::SQLITE_IOERR_SHORT_READ,
             Err(error) => {
                 vfs::record_last_error(ffi::SQLITE_IOERR_READ, error.to_string());
-                return ffi::SQLITE_IOERR_READ;
+                ffi::SQLITE_IOERR_READ
             }
-        };
-        if complete {
-            ffi::SQLITE_OK
-        } else {
-            ffi::SQLITE_IOERR_SHORT_READ
         }
     })
 }
@@ -170,28 +154,15 @@ unsafe extern "C" fn x_write(
         vfs::record_last_error(ffi::SQLITE_READONLY, "write attempted on read-only file");
         return ffi::SQLITE_READONLY;
     }
-    let Some(amount) = checked_amount(amount) else {
-        return ffi::SQLITE_IOERR_WRITE;
-    };
-    let Some(offset) = checked_offset(offset) else {
+    let (Some(amount), Some(offset)) = (checked_amount(amount), checked_offset(offset)) else {
         return ffi::SQLITE_IOERR_WRITE;
     };
     let bytes = std::slice::from_raw_parts(buf.cast::<u8>(), amount);
     if let FileKind::Temp(temp) = &mut file.kind {
-        return if temp.write(offset, bytes) {
-            ffi::SQLITE_OK
-        } else {
-            ffi::SQLITE_IOERR_WRITE
-        };
+        return if temp.write(offset, bytes) { ffi::SQLITE_OK } else { ffi::SQLITE_IOERR_WRITE };
     }
     memory::with_context(file.context, || {
-        #[cfg(any(
-            test,
-            debug_assertions,
-            feature = "bench-profile",
-            feature = "query-metrics"
-        ))]
-        crate::read_metrics::record_x_write(amount);
+        record_metric!(record_x_write, amount);
         match stable_blob::write_at(offset, bytes) {
             Ok(()) => ffi::SQLITE_OK,
             Err(error) => {
@@ -212,11 +183,7 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
         return ffi::SQLITE_IOERR_TRUNCATE;
     };
     if let FileKind::Temp(temp) = &mut file.kind {
-        return if temp.truncate(size) {
-            ffi::SQLITE_OK
-        } else {
-            ffi::SQLITE_IOERR_TRUNCATE
-        };
+        return if temp.truncate(size) { ffi::SQLITE_OK } else { ffi::SQLITE_IOERR_TRUNCATE };
     }
     memory::with_context(file.context, || match stable_blob::truncate(size) {
         Ok(()) => ffi::SQLITE_OK,
@@ -235,114 +202,58 @@ unsafe extern "C" fn x_file_size(
     file: *mut ffi::sqlite3_file,
     out: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_x_file_size();
+    record_metric!(record_x_file_size);
     let file = &mut *file.cast::<IcStableFile>();
-    if let FileKind::Temp(temp) = &file.kind {
-        let Ok(size) = ffi::sqlite3_int64::try_from(temp.len()) else {
-            return ffi::SQLITE_IOERR_FSTAT;
-        };
-        *out = size;
-        return ffi::SQLITE_OK;
-    }
-    if file.read_only {
+    let size = if let FileKind::Temp(temp) = &file.kind {
+        Ok(temp.len())
+    } else if file.read_only {
         if let Some(block) = &file.read_snapshot {
-            let Ok(size) = ffi::sqlite3_int64::try_from(block.db_size) else {
-                return ffi::SQLITE_IOERR_FSTAT;
-            };
-            *out = size;
-            return ffi::SQLITE_OK;
+            Ok(block.db_size)
+        } else {
+            memory::with_context(file.context, || {
+                let block = Superblock::load_cached()?;
+                let size = block.db_size;
+                file.read_snapshot = Some(block);
+                Ok(size)
+            })
         }
-        return memory::with_context(file.context, || {
-            let size = match Superblock::load() {
-                Ok(block) => {
-                    let size = block.db_size;
-                    file.read_snapshot = Some(block);
-                    size
-                }
-                Err(error) => {
-                    vfs::record_last_error(ffi::SQLITE_IOERR_FSTAT, error.to_string());
-                    return ffi::SQLITE_IOERR_FSTAT;
-                }
-            };
-            let Ok(size) = ffi::sqlite3_int64::try_from(size) else {
-                return ffi::SQLITE_IOERR_FSTAT;
-            };
-            *out = size;
-            ffi::SQLITE_OK
-        });
+    } else {
+        memory::with_context(file.context, stable_blob::file_size)
+    };
+    match size {
+        Ok(value) => match ffi::sqlite3_int64::try_from(value) {
+            Ok(v) => { *out = v; ffi::SQLITE_OK }
+            Err(_) => ffi::SQLITE_IOERR_FSTAT,
+        },
+        Err(error) => {
+            vfs::record_last_error(ffi::SQLITE_IOERR_FSTAT, error.to_string());
+            ffi::SQLITE_IOERR_FSTAT
+        }
     }
-    memory::with_context(file.context, || {
-        let size = match stable_blob::file_size() {
-            Ok(value) => value,
-            Err(error) => {
-                vfs::record_last_error(ffi::SQLITE_IOERR_FSTAT, error.to_string());
-                return ffi::SQLITE_IOERR_FSTAT;
-            }
-        };
-        let Ok(size) = ffi::sqlite3_int64::try_from(size) else {
-            return ffi::SQLITE_IOERR_FSTAT;
-        };
-        *out = size;
-        ffi::SQLITE_OK
-    })
 }
 
 unsafe extern "C" fn x_lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_x_lock();
+    record_metric!(record_x_lock);
     let file = &mut *file.cast::<IcStableFile>();
-    if !matches!(file.kind, FileKind::Main) {
-        return ffi::SQLITE_OK;
+    if matches!(file.kind, FileKind::Main) {
+        lock::lock_for(file.context, level);
     }
-    lock::lock_for(file.context, level);
     ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn x_unlock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_x_unlock();
+    record_metric!(record_x_unlock);
     let file = &mut *file.cast::<IcStableFile>();
-    if !matches!(file.kind, FileKind::Main) {
-        return ffi::SQLITE_OK;
+    if matches!(file.kind, FileKind::Main) {
+        lock::unlock_for(file.context, level);
     }
-    lock::unlock_for(file.context, level);
     ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn x_check_reserved_lock(file: *mut ffi::sqlite3_file, out: *mut c_int) -> c_int {
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_x_check_reserved_lock();
+    record_metric!(record_x_check_reserved_lock);
     let file = &mut *file.cast::<IcStableFile>();
-    if !matches!(file.kind, FileKind::Main) {
-        *out = 0;
-        return ffi::SQLITE_OK;
-    }
-    *out = if lock::has_reserved_for(file.context) {
-        1
-    } else {
-        0
-    };
+    *out = c_int::from(matches!(file.kind, FileKind::Main) && lock::has_reserved_for(file.context));
     ffi::SQLITE_OK
 }
 
@@ -351,13 +262,7 @@ unsafe extern "C" fn x_file_control(
     op: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_x_file_control();
+    record_metric!(record_x_file_control);
     let file = &mut *file.cast::<IcStableFile>();
     match op {
         ffi::SQLITE_FCNTL_LOCKSTATE => write_c_int(arg, lock::level_for(file.context)),
@@ -367,22 +272,21 @@ unsafe extern "C" fn x_file_control(
         ffi::SQLITE_FCNTL_SIZE_HINT | ffi::SQLITE_FCNTL_CHUNK_SIZE => ffi::SQLITE_OK,
         ffi::SQLITE_FCNTL_HAS_MOVED => write_c_int(arg, 0),
         ffi::SQLITE_FCNTL_VFSNAME => {
-            if arg.is_null() {
-                return ffi::SQLITE_OK;
+            if !arg.is_null() {
+                static FORMAT: &[u8] = b"%s\0";
+                static NAME: &[u8] = b"icstable\0";
+                *arg.cast::<*mut c_char>() =
+                    ffi::sqlite3_mprintf(FORMAT.as_ptr().cast(), NAME.as_ptr().cast::<c_char>());
             }
-            static FORMAT: &[u8] = b"%s\0";
-            static NAME: &[u8] = b"icstable\0";
-            let out = arg.cast::<*mut c_char>();
-            *out = ffi::sqlite3_mprintf(FORMAT.as_ptr().cast(), NAME.as_ptr().cast::<c_char>());
             ffi::SQLITE_OK
         }
         ffi::SQLITE_FCNTL_POWERSAFE_OVERWRITE => {
             if !arg.is_null() {
-                let value = *(arg.cast::<c_int>());
+                let value = *arg.cast::<c_int>();
                 if value >= 0 {
                     file.powersafe_overwrite = value != 0;
                 }
-                *(arg.cast::<c_int>()) = if file.powersafe_overwrite { 1 } else { 0 };
+                *arg.cast::<c_int>() = c_int::from(file.powersafe_overwrite);
             }
             ffi::SQLITE_OK
         }
@@ -395,17 +299,8 @@ unsafe extern "C" fn x_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
 }
 
 unsafe extern "C" fn x_device_characteristics(file: *mut ffi::sqlite3_file) -> c_int {
-    #[cfg(any(
-        test,
-        debug_assertions,
-        feature = "bench-profile",
-        feature = "query-metrics"
-    ))]
-    crate::read_metrics::record_x_device_characteristics();
-    let file = &mut *file.cast::<IcStableFile>();
-    if file.powersafe_overwrite {
-        // Stable writes affect only the requested byte range; image publish
-        // happens separately through the superblock.
+    record_metric!(record_x_device_characteristics);
+    if (*file.cast::<IcStableFile>()).powersafe_overwrite {
         ffi::SQLITE_IOCAP_POWERSAFE_OVERWRITE
     } else {
         0
