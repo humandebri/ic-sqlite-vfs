@@ -34,21 +34,25 @@ PocketIC regression の
 in-place commit の rollback 契約を確認する release blocker とする。このテストは
 dirty page write 後、superblock publish 前に trap した failed update が旧 active
 image と metadata を残すことを検証する。
-Verus zero extent lemmas marked `#[verifier::external_body]` are tracked trusted
-axioms for this release. The release gate compensates with Rust property tests
-that compare the production normalizer against an independent model, but this is
-not a full mechanical proof of the production Rust implementation.
+The release gate runs the Verus models, including the inductive proofs for the
+zero-extent lemmas, and Rust property tests that compare the production
+normalizer with an independent model. The proofs cover the abstract models.
 
 `cargo package --list` では `docs/PUBLIC_API_2_0.snapshot` と release
 check scripts を含め、`target/`、`node_modules/`、`package-lock.json` を
 含めない。PocketIC fixture は nested Cargo package なので crates.io
 tarballではなく git tag checkout 側のrelease gateで検証する。
 
+## 2.2.0 Notes
+
+See [2.2.0 release notes](RELEASE_2_2_0.md) for the raw page and row value APIs,
+sparse checksum measurements, and upgrade requirements. The tag workflow uses
+these notes as the GitHub Release body.
+
 ## 2.1.0 Notes
 
 See [2.1.0 release notes](RELEASE_2_1_0.md) for budgets, measurements, migration
-checksums, dependency updates and upgrade requirements. The tag workflow uses
-these notes as the GitHub Release body.
+checksums, dependency updates and upgrade requirements.
 
 ## 2.0.0 Layout Notes
 
