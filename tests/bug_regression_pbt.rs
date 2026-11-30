@@ -108,8 +108,8 @@ fn pbt_memory_manager_bucket_cache_and_bounds_no_overflow() {
             ));
 
             let backing = VectorMemory::default();
-            let mm = MemoryManager::init_strict_with_bucket_size(backing.clone(), bucket_size)
-                .unwrap();
+            let mm =
+                MemoryManager::init_strict_with_bucket_size(backing.clone(), bucket_size).unwrap();
             let mut models: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             let mems = [
                 mm.get(MemoryId::new(0)),
@@ -229,8 +229,7 @@ fn pbt_cached_statement_reuse_after_errors() {
                     let k = format!("k{key_id}");
                     match kind {
                         0 => {
-                            let mut s =
-                                c.prepare_cached("INSERT INTO kv(k, v) VALUES (?1, ?2)")?;
+                            let mut s = c.prepare_cached("INSERT INTO kv(k, v) VALUES (?1, ?2)")?;
                             let res = s.execute(params![k.as_str(), val]);
                             if model.contains_key(&k) {
                                 assert!(matches!(res, Err(DbError::Constraint(_))));
@@ -358,10 +357,8 @@ fn pbt_v8_sparse_delta_and_fast_checksum_match_model() {
                         bufs.push((pgno, vec![byte; ps]));
                     }
                 }
-                let refs: Vec<(u32, &[u8])> = bufs
-                    .iter()
-                    .map(|(p, b)| (*p, b.as_slice()))
-                    .collect();
+                let refs: Vec<(u32, &[u8])> =
+                    bufs.iter().map(|(p, b)| (*p, b.as_slice())).collect();
 
                 // Update reference model: writes first, then truncate/extend to commit_pages.
                 for (pgno, buf) in &bufs {

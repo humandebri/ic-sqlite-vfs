@@ -200,11 +200,11 @@ pub(crate) fn apply_page_delta_direct(
         });
     }
     normalize_zero_extents_without_limit(&mut extents);
-    let temporary_limit = MAX_ZERO_EXTENTS
-        .checked_add(dirty_page_nos.len())
-        .ok_or(StableMemoryError::ZeroExtentLimitExceeded {
+    let temporary_limit = MAX_ZERO_EXTENTS.checked_add(dirty_page_nos.len()).ok_or(
+        StableMemoryError::ZeroExtentLimitExceeded {
             limit: MAX_ZERO_EXTENTS,
-        })?;
+        },
+    )?;
     enforce_temporary_zero_extent_limit(&extents, temporary_limit)?;
     subtract_sorted_pages(&mut extents, dirty_page_nos.iter().copied());
     enforce_zero_extent_limit(&extents)?;
@@ -719,7 +719,8 @@ fn zero_extents_after_commit(
     overlay: &Overlay,
     final_page_count: u64,
 ) -> Result<Vec<ZeroExtent>, StableMemoryError> {
-    let mut extents = Vec::with_capacity(block.zero_extents().len() + overlay.zero_extents().len() + 2);
+    let mut extents =
+        Vec::with_capacity(block.zero_extents().len() + overlay.zero_extents().len() + 2);
     extents.extend_from_slice(block.zero_extents());
     let old_page_count = page_count_for_size(block.db_size)?;
     let dirty_pages = overlay.dirty_pages();
@@ -1074,10 +1075,7 @@ fn fold_logical_fnv1a64(
         let page_no = offset / ps;
         if let Some(extent) = find_zero_extent_containing(block, page_no) {
             // Fast O(log(span)) FNV-1a zero folding across the entire zero-masked extent!
-            let extent_end_bytes = extent
-                .end_page
-                .saturating_mul(ps)
-                .min(end);
+            let extent_end_bytes = extent.end_page.saturating_mul(ps).min(end);
             let span = extent_end_bytes - offset;
             hash = fold_fnv1a64_zeros(hash, span);
             offset = extent_end_bytes;

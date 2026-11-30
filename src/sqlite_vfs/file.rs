@@ -52,7 +52,9 @@ impl IcStableFile {
         read_snapshot: Option<Rc<Superblock>>,
     ) -> Self {
         Self {
-            base: ffi::sqlite3_file { pMethods: ptr::null() },
+            base: ffi::sqlite3_file {
+                pMethods: ptr::null(),
+            },
             context,
             kind,
             read_only,
@@ -113,7 +115,11 @@ unsafe extern "C" fn x_read(
     let dst = std::slice::from_raw_parts_mut(buf.cast::<u8>(), amount);
     let file = &mut *file.cast::<IcStableFile>();
     if let FileKind::Temp(temp) = &mut file.kind {
-        return if temp.read(offset, dst) { ffi::SQLITE_OK } else { ffi::SQLITE_IOERR_SHORT_READ };
+        return if temp.read(offset, dst) {
+            ffi::SQLITE_OK
+        } else {
+            ffi::SQLITE_IOERR_SHORT_READ
+        };
     }
     memory::with_context(file.context, || {
         record_metric!(record_x_read, amount);
@@ -128,7 +134,12 @@ unsafe extern "C" fn x_read(
                     }
                 },
             };
-            stable_blob::read_base_at_with_page_cache(block, offset, dst, &mut file.read_page_offsets)
+            stable_blob::read_base_at_with_page_cache(
+                block,
+                offset,
+                dst,
+                &mut file.read_page_offsets,
+            )
         } else {
             stable_blob::read_at(offset, dst)
         };
@@ -159,7 +170,11 @@ unsafe extern "C" fn x_write(
     };
     let bytes = std::slice::from_raw_parts(buf.cast::<u8>(), amount);
     if let FileKind::Temp(temp) = &mut file.kind {
-        return if temp.write(offset, bytes) { ffi::SQLITE_OK } else { ffi::SQLITE_IOERR_WRITE };
+        return if temp.write(offset, bytes) {
+            ffi::SQLITE_OK
+        } else {
+            ffi::SQLITE_IOERR_WRITE
+        };
     }
     memory::with_context(file.context, || {
         record_metric!(record_x_write, amount);
@@ -183,7 +198,11 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
         return ffi::SQLITE_IOERR_TRUNCATE;
     };
     if let FileKind::Temp(temp) = &mut file.kind {
-        return if temp.truncate(size) { ffi::SQLITE_OK } else { ffi::SQLITE_IOERR_TRUNCATE };
+        return if temp.truncate(size) {
+            ffi::SQLITE_OK
+        } else {
+            ffi::SQLITE_IOERR_TRUNCATE
+        };
     }
     memory::with_context(file.context, || match stable_blob::truncate(size) {
         Ok(()) => ffi::SQLITE_OK,
@@ -222,7 +241,10 @@ unsafe extern "C" fn x_file_size(
     };
     match size {
         Ok(value) => match ffi::sqlite3_int64::try_from(value) {
-            Ok(v) => { *out = v; ffi::SQLITE_OK }
+            Ok(v) => {
+                *out = v;
+                ffi::SQLITE_OK
+            }
             Err(_) => ffi::SQLITE_IOERR_FSTAT,
         },
         Err(error) => {

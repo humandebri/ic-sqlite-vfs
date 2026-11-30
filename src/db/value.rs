@@ -72,7 +72,10 @@ pub(crate) fn bind_all_with_count(
     expected: usize,
 ) -> Result<(), DbError> {
     if values.len() != expected {
-        return Err(DbError::ParameterCountMismatch { expected, actual: values.len() });
+        return Err(DbError::ParameterCountMismatch {
+            expected,
+            actual: values.len(),
+        });
     }
     for (index, value) in values.iter().enumerate() {
         let param = c_int::try_from(index + 1).map_err(|_| DbError::TooManyParameters)?;
@@ -115,7 +118,13 @@ pub(crate) fn bind_named_all(
 fn bind_text(statement: *mut ffi::sqlite3_stmt, index: c_int, value: &str) -> Result<(), DbError> {
     let len = c_int::try_from(value.len()).map_err(|_| DbError::TextTooLarge)?;
     bind_result(unsafe {
-        ffi::sqlite3_bind_text(statement, index, value.as_ptr().cast(), len, ffi::SQLITE_TRANSIENT())
+        ffi::sqlite3_bind_text(
+            statement,
+            index,
+            value.as_ptr().cast(),
+            len,
+            ffi::SQLITE_TRANSIENT(),
+        )
     })
 }
 
@@ -162,7 +171,11 @@ fn named_parameters(statement: *mut ffi::sqlite3_stmt) -> Result<Vec<String>, Db
         if name.is_null() {
             return Err(DbError::AnonymousParameterInNamedBind { index });
         }
-        names.push(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned());
+        names.push(
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     Ok(names)
 }

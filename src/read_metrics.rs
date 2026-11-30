@@ -82,38 +82,78 @@ fn record_pair(calls: &AtomicU64, amount: &AtomicU64, value: u64) {
 }
 
 #[inline(always)]
-pub(crate) fn record_x_read(bytes: usize) { record_pair(&X_READ_CALLS, &X_READ_BYTES, bytes as u64); }
+pub(crate) fn record_x_read(bytes: usize) {
+    record_pair(&X_READ_CALLS, &X_READ_BYTES, bytes as u64);
+}
 #[inline(always)]
-pub(crate) fn record_x_write(bytes: usize) { record_pair(&X_WRITE_CALLS, &X_WRITE_BYTES, bytes as u64); }
+pub(crate) fn record_x_write(bytes: usize) {
+    record_pair(&X_WRITE_CALLS, &X_WRITE_BYTES, bytes as u64);
+}
 #[inline(always)]
-pub(crate) fn record_x_file_size() { add(&X_FILE_SIZE_CALLS, 1); }
+pub(crate) fn record_x_file_size() {
+    add(&X_FILE_SIZE_CALLS, 1);
+}
 #[inline(always)]
-pub(crate) fn record_x_lock() { add(&X_LOCK_CALLS, 1); }
+pub(crate) fn record_x_lock() {
+    add(&X_LOCK_CALLS, 1);
+}
 #[inline(always)]
-pub(crate) fn record_x_unlock() { add(&X_UNLOCK_CALLS, 1); }
+pub(crate) fn record_x_unlock() {
+    add(&X_UNLOCK_CALLS, 1);
+}
 #[inline(always)]
-pub(crate) fn record_x_check_reserved_lock() { add(&X_CHECK_RESERVED_LOCK_CALLS, 1); }
+pub(crate) fn record_x_check_reserved_lock() {
+    add(&X_CHECK_RESERVED_LOCK_CALLS, 1);
+}
 #[inline(always)]
-pub(crate) fn record_x_file_control() { add(&X_FILE_CONTROL_CALLS, 1); }
+pub(crate) fn record_x_file_control() {
+    add(&X_FILE_CONTROL_CALLS, 1);
+}
 #[inline(always)]
-pub(crate) fn record_x_device_characteristics() { add(&X_DEVICE_CHARACTERISTICS_CALLS, 1); }
+pub(crate) fn record_x_device_characteristics() {
+    add(&X_DEVICE_CHARACTERISTICS_CALLS, 1);
+}
 #[inline(always)]
-pub(crate) fn record_stable_data_read(bytes: usize) { record_pair(&STABLE_DATA_READ_CALLS, &STABLE_DATA_READ_BYTES, bytes as u64); }
+pub(crate) fn record_stable_data_read(bytes: usize) {
+    record_pair(
+        &STABLE_DATA_READ_CALLS,
+        &STABLE_DATA_READ_BYTES,
+        bytes as u64,
+    );
+}
 #[inline(always)]
-pub(crate) fn record_stable_data_write(bytes: usize) { record_pair(&STABLE_DATA_WRITE_CALLS, &STABLE_DATA_WRITE_BYTES, bytes as u64); }
+pub(crate) fn record_stable_data_write(bytes: usize) {
+    record_pair(
+        &STABLE_DATA_WRITE_CALLS,
+        &STABLE_DATA_WRITE_BYTES,
+        bytes as u64,
+    );
+}
 #[inline(always)]
-pub(crate) fn record_stable_grow(pages: u64) { record_pair(&STABLE_GROW_CALLS, &STABLE_GROW_PAGES, pages); }
+pub(crate) fn record_stable_grow(pages: u64) {
+    record_pair(&STABLE_GROW_CALLS, &STABLE_GROW_PAGES, pages);
+}
 #[inline(always)]
-pub(crate) fn record_superblock_load() { add(&SUPERBLOCK_LOADS, 1); }
+pub(crate) fn record_superblock_load() {
+    add(&SUPERBLOCK_LOADS, 1);
+}
 #[inline(always)]
 #[allow(dead_code)]
-pub(crate) fn record_commit_load(instructions: u64) { add(&COMMIT_LOAD, instructions); }
+pub(crate) fn record_commit_load(instructions: u64) {
+    add(&COMMIT_LOAD, instructions);
+}
 #[inline(always)]
-pub(crate) fn record_commit_capacity(instructions: u64) { add(&COMMIT_CAPACITY, instructions); }
+pub(crate) fn record_commit_capacity(instructions: u64) {
+    add(&COMMIT_CAPACITY, instructions);
+}
 #[inline(always)]
-pub(crate) fn record_commit_page_write(instructions: u64) { add(&COMMIT_PAGE_WRITE, instructions); }
+pub(crate) fn record_commit_page_write(instructions: u64) {
+    add(&COMMIT_PAGE_WRITE, instructions);
+}
 #[inline(always)]
-pub(crate) fn record_commit_superblock_store(instructions: u64) { add(&COMMIT_SUPERBLOCK_STORE, instructions); }
+pub(crate) fn record_commit_superblock_store(instructions: u64) {
+    add(&COMMIT_SUPERBLOCK_STORE, instructions);
+}
 
 #[inline(always)]
 #[cfg(feature = "query-metrics")]
@@ -129,7 +169,11 @@ pub(crate) fn metrics_enabled() -> bool {
 #[inline(always)]
 pub(crate) fn instruction_counter() -> u64 {
     #[cfg(target_arch = "wasm32")]
-    { ic_cdk::api::performance_counter(0) }
+    {
+        ic_cdk::api::performance_counter(0)
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    { 0 }
+    {
+        0
+    }
 }

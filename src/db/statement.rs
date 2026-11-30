@@ -462,7 +462,8 @@ impl<'connection> Statement<'connection> {
     where
         F: FnOnce(&Row<'_>) -> Result<T, DbError>,
     {
-        self.query_optional_named(values, f)?.ok_or(DbError::NotFound)
+        self.query_optional_named(values, f)?
+            .ok_or(DbError::NotFound)
     }
 
     pub fn query_optional<T, F>(
@@ -745,7 +746,13 @@ fn bind_text_static(
 ) -> Result<(), DbError> {
     let len = std::ffi::c_int::try_from(value.len()).map_err(|_| DbError::TextTooLarge)?;
     crate::db::value::bind_result(unsafe {
-        ffi::sqlite3_bind_text(statement, index, value.as_ptr().cast(), len, ffi::SQLITE_STATIC())
+        ffi::sqlite3_bind_text(
+            statement,
+            index,
+            value.as_ptr().cast(),
+            len,
+            ffi::SQLITE_STATIC(),
+        )
     })
 }
 

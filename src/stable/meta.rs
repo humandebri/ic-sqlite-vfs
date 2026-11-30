@@ -353,11 +353,7 @@ impl Superblock {
         )
     }
 
-    fn decode_parts(
-        header: &[u8; EXTENTS_OFFSET],
-        extent_bytes: &[u8],
-        count: usize,
-    ) -> Self {
+    fn decode_parts(header: &[u8; EXTENTS_OFFSET], extent_bytes: &[u8], count: usize) -> Self {
         let mut zero_extents = Vec::with_capacity(count);
         for index in 0..count {
             let offset = index * ZERO_EXTENT_BYTES;

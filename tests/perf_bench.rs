@@ -26,7 +26,10 @@ fn bench_hot_paths() {
     let pages: Vec<(u32, &[u8])> = (1..=2000_u32).map(|p| (p, page_buf.as_slice())).collect();
     let t0 = Instant::now();
     let _cs = h.apply_page_delta(SQLITE_PAGE_SIZE, 2000, &pages).unwrap();
-    println!("BENCH end_to_end_apply_delta_2000_pages: {:?}", t0.elapsed());
+    println!(
+        "BENCH end_to_end_apply_delta_2000_pages: {:?}",
+        t0.elapsed()
+    );
 
     // 1b. Overlay-backed SQLite write transaction (many dirty pages buffered in overlay)
     let h = fresh_handle();
@@ -46,26 +49,33 @@ fn bench_hot_paths() {
 
     // 2. Sparse/zero-masked checksum (2000 pages, only page 1 and 2000 non-zero)
     let h = fresh_handle();
-    let sparse_pages: Vec<(u32, &[u8])> = vec![(1, page_buf.as_slice()), (2000, page_buf.as_slice())];
-    h.apply_page_delta(SQLITE_PAGE_SIZE, 2000, &sparse_pages).unwrap();
+    let sparse_pages: Vec<(u32, &[u8])> =
+        vec![(1, page_buf.as_slice()), (2000, page_buf.as_slice())];
+    h.apply_page_delta(SQLITE_PAGE_SIZE, 2000, &sparse_pages)
+        .unwrap();
     let t0 = Instant::now();
     let mut acc = 0_u64;
     for _ in 0..20 {
         acc ^= h.db_checksum().unwrap();
     }
-    println!("BENCH sparse_2000_pages_checksum_x20: {:?} (acc={acc})", t0.elapsed());
+    println!(
+        "BENCH sparse_2000_pages_checksum_x20: {:?} (acc={acc})",
+        t0.elapsed()
+    );
 
     // 3. Zero-extent heavy commit: 500 disjoint zero extents + 500 dirty pages overwriting them
     let h = fresh_handle();
     let even_pages: Vec<(u32, &[u8])> = (0..500_u32)
         .map(|i| (i * 2 + 1, page_buf.as_slice()))
         .collect();
-    h.apply_page_delta(SQLITE_PAGE_SIZE, 1000, &even_pages).unwrap();
+    h.apply_page_delta(SQLITE_PAGE_SIZE, 1000, &even_pages)
+        .unwrap();
     let odd_pages: Vec<(u32, &[u8])> = (0..500_u32)
         .map(|i| (i * 2 + 2, page_buf.as_slice()))
         .collect();
     let t0 = Instant::now();
-    h.apply_page_delta(SQLITE_PAGE_SIZE, 1000, &odd_pages).unwrap();
+    h.apply_page_delta(SQLITE_PAGE_SIZE, 1000, &odd_pages)
+        .unwrap();
     println!("BENCH zero_extent_500_dirty_500_commit: {:?}", t0.elapsed());
 
     // 4. SQLite batch insert 10,000 rows + 10,000 point reads

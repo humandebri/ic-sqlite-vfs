@@ -513,10 +513,7 @@ impl DbHandle {
             ));
         }
         if commit_pages == 0 {
-            return Err(DbError::Sqlite(
-                1,
-                "commit_pages must be >= 1".to_string(),
-            ));
+            return Err(DbError::Sqlite(1, "commit_pages must be >= 1".to_string()));
         }
 
         self.with_context(|| {
@@ -528,7 +525,9 @@ impl DbHandle {
                 if *pgno == 0 || *pgno > commit_pages {
                     return Err(DbError::Sqlite(
                         1,
-                        format!("invalid 1-based page number {pgno} for commit_pages={commit_pages}"),
+                        format!(
+                            "invalid 1-based page number {pgno} for commit_pages={commit_pages}"
+                        ),
                     ));
                 }
                 if data.len() != page_size as usize {
@@ -552,7 +551,10 @@ impl DbHandle {
 
     pub fn read_raw_page(self, pgno: u32) -> Result<Vec<u8>, DbError> {
         if pgno == 0 {
-            return Err(DbError::Sqlite(1, "page number must be 1-based".to_string()));
+            return Err(DbError::Sqlite(
+                1,
+                "page number must be 1-based".to_string(),
+            ));
         }
         self.with_context(|| {
             let page = stable_blob::read_base_page(u64::from(pgno - 1))?;
@@ -564,8 +566,9 @@ impl DbHandle {
         self.with_context(|| {
             let size = stable_blob::file_size()?;
             let pages = stable_blob::page_count_for_size(size)?;
-            u32::try_from(pages)
-                .map_err(|_| DbError::Stable(crate::stable::memory::StableMemoryError::OffsetOverflow))
+            u32::try_from(pages).map_err(|_| {
+                DbError::Stable(crate::stable::memory::StableMemoryError::OffsetOverflow)
+            })
         })
     }
 }

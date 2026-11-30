@@ -261,8 +261,7 @@ impl Overlay {
     }
 
     fn insert_clean_page(&mut self, page_no: u64, page: Vec<u8>) {
-        if self.pages.contains_key(&page_no)
-            || self.clean_pages.iter().any(|(p, _)| *p == page_no)
+        if self.pages.contains_key(&page_no) || self.clean_pages.iter().any(|(p, _)| *p == page_no)
         {
             return;
         }

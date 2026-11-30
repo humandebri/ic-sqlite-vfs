@@ -34,7 +34,10 @@ pub enum ColumnValue {
 
 impl Row<'_> {
     pub(crate) fn new(raw: *mut ffi::sqlite3_stmt) -> Self {
-        Self { raw, _row: PhantomData }
+        Self {
+            raw,
+            _row: PhantomData,
+        }
     }
 
     pub fn column_count(&self) -> usize {

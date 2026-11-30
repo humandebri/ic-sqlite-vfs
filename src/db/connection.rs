@@ -346,7 +346,11 @@ impl Connection {
             .map(|value| value.unwrap_or(0) != 0)
     }
 
-    pub fn query_scalar<T: FromColumn>(&self, sql: &str, values: &[&dyn ToSql]) -> Result<T, DbError> {
+    pub fn query_scalar<T: FromColumn>(
+        &self,
+        sql: &str,
+        values: &[&dyn ToSql],
+    ) -> Result<T, DbError> {
         self.query_one(sql, values, |row| row.get(0))
     }
 
@@ -371,15 +375,21 @@ impl Connection {
         sql: &str,
         value: &str,
     ) -> Result<Option<String>, DbError> {
-        self.prepare_cached(sql)?.query_optional_string_text_borrowed(value)
+        self.prepare_cached(sql)?
+            .query_optional_string_text_borrowed(value)
     }
 
     #[doc(hidden)]
-    pub fn query_text_iter_text_len_sum<'value, I>(&self, sql: &str, values: I) -> Result<u64, DbError>
+    pub fn query_text_iter_text_len_sum<'value, I>(
+        &self,
+        sql: &str,
+        values: I,
+    ) -> Result<u64, DbError>
     where
         I: ExactSizeIterator<Item = &'value str>,
     {
-        self.prepare_cached(sql)?.query_text_iter_text_len_sum(values)
+        self.prepare_cached(sql)?
+            .query_text_iter_text_len_sum(values)
     }
 
     pub fn query_optional_scalar_named<T: FromColumn>(
