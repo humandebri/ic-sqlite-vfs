@@ -20,7 +20,7 @@ stable memory.
 
 ## Status
 
-Repository version: `2.1.0` (release preparation).
+Repository version: `2.2.0`.
 
 The core VFS, transaction facade, checksum flow, and upgrade persistence tests
 are in place. The repository carries the active `2.x` compatibility contract
@@ -32,6 +32,13 @@ direct `ic-stable-structures` dependency for SQLite storage.
 
 See [docs/API_STABILITY.md](docs/API_STABILITY.md) for the `2.0` compatibility
 contract.
+
+### Additions in 2.2.0
+
+Version `2.2.0` adds raw SQLite page operations and dynamic row value access,
+and speeds up checksum calculation over sparse images. See the
+[2.2.0 release notes](docs/RELEASE_2_2_0.md) for the API changes, benchmark
+scope, and upgrade requirements.
 
 ### Additions in 2.1.0
 
@@ -307,7 +314,7 @@ only for this repository's reference canister.
 
 ```toml
 [dependencies]
-ic-sqlite-vfs = { version = "2.1.0", default-features = false, features = ["sqlite-precompiled"] }
+ic-sqlite-vfs = { version = "2.2.0", default-features = false, features = ["sqlite-precompiled"] }
 ```
 
 `sqlite-precompiled` links the vendored `wasm32-unknown-unknown` SQLite archive
