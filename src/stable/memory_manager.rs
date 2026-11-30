@@ -283,8 +283,10 @@ impl<M: Memory> MemoryManagerInner<M> {
             memory: std::ptr::addr_of!(self.memory),
             allocated_buckets_ptr: std::ptr::addr_of_mut!(self.allocated_buckets),
             memory_bucket_ptr: std::ptr::addr_of_mut!(self.memory_buckets[id.0 as usize]),
+            memory_size_ptr: std::ptr::addr_of_mut!(self.memory_sizes_in_pages[id.0 as usize]),
             old_allocated,
             old_bucket_len,
+            old_size,
             buckets: rollback_buckets,
             committed: false,
             _memory: std::marker::PhantomData,
@@ -410,8 +412,10 @@ struct AllocationRollback<'memory, M: Memory> {
     memory: *const M,
     allocated_buckets_ptr: *mut u16,
     memory_bucket_ptr: *mut Vec<BucketId>,
+    memory_size_ptr: *mut u64,
     old_allocated: u16,
     old_bucket_len: usize,
+    old_size: u64,
     buckets: Vec<BucketId>,
     committed: bool,
     _memory: std::marker::PhantomData<&'memory M>,
@@ -425,6 +429,7 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
         unsafe {
             *self.allocated_buckets_ptr = self.old_allocated;
             (*self.memory_bucket_ptr).truncate(self.old_bucket_len);
+            *self.memory_size_ptr = self.old_size;
         }
         for bucket in self.buckets.iter().copied() {
             let memory = unsafe { &*self.memory };
@@ -434,5 +439,73 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
                 &[UNALLOCATED_BUCKET_MARKER],
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stable::raw_memory::VectorMemory;
+    use std::cell::Cell;
+
+    #[derive(Clone)]
+    struct FailHeaderWriteMemory {
+        inner: VectorMemory,
+        fail_header_write: Rc<Cell<bool>>,
+    }
+
+    impl Memory for FailHeaderWriteMemory {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn grow(&self, pages: u64) -> i64 {
+            self.inner.grow(pages)
+        }
+
+        fn read(&self, offset: u64, dst: &mut [u8]) {
+            self.inner.read(offset, dst);
+        }
+
+        fn write(&self, offset: u64, src: &[u8]) {
+            if offset == 0 && self.fail_header_write.get() {
+                panic!("injected header write failure");
+            }
+            self.inner.write(offset, src);
+        }
+    }
+
+    #[test]
+    fn grow_rolls_back_virtual_size_on_header_write_panic() {
+        let fail_header_write = Rc::new(Cell::new(false));
+        let raw = FailHeaderWriteMemory {
+            inner: VectorMemory::default(),
+            fail_header_write: Rc::clone(&fail_header_write),
+        };
+        let manager = MemoryManager::init_with_bucket_size(raw, 2);
+        let mem = manager.get(MemoryId::new(1));
+
+        assert_eq!(mem.grow(1), 0);
+        assert_eq!(mem.size(), 1);
+
+        fail_header_write.set(true);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mem.grow(3);
+        }))
+        .is_err();
+        assert!(panicked, "expected injected header write panic");
+
+        // Virtual size must be restored so bounds checks cannot outlive rolled-back buckets.
+        assert_eq!(mem.size(), 1);
+
+        fail_header_write.set(false);
+        assert_eq!(mem.grow(3), 1);
+        assert_eq!(mem.size(), 4);
+
+        let payload = [0x5A_u8; 16];
+        mem.write(3 * STABLE_PAGE_SIZE, &payload);
+        let mut out = [0_u8; 16];
+        mem.read(3 * STABLE_PAGE_SIZE, &mut out);
+        assert_eq!(out, payload);
     }
 }

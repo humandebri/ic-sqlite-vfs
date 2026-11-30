@@ -150,6 +150,9 @@ impl<'connection> Statement<'connection> {
             Ok(rc) => Err(sqlite_error(self.db, rc)),
             Err(error) => Err(error),
         };
+        unsafe {
+            let _ = ffi::sqlite3_reset(self.raw.as_ptr());
+        }
         self.clear_bindings();
         result
     }
@@ -162,9 +165,8 @@ impl<'connection> Statement<'connection> {
                 actual: expected_params,
             });
         }
-        let reset_rc = unsafe { ffi::sqlite3_reset(self.raw.as_ptr()) };
-        if reset_rc != ffi::SQLITE_OK {
-            return Err(sqlite_error(self.db, reset_rc));
+        unsafe {
+            let _ = ffi::sqlite3_reset(self.raw.as_ptr());
         }
         Ok(())
     }

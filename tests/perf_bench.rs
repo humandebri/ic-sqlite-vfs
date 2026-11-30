@@ -21,12 +21,28 @@ fn bench_hot_paths() {
     let page_len = SQLITE_PAGE_SIZE as usize;
     let page_buf = vec![0xAB_u8; page_len];
 
-    // 1. Bulk overlay dirty-page write (2000 pages via apply_page_delta)
+    // 1. End-to-end bulk page delta write + checksum refresh (2000 pages via apply_page_delta)
     let h = fresh_handle();
     let pages: Vec<(u32, &[u8])> = (1..=2000_u32).map(|p| (p, page_buf.as_slice())).collect();
     let t0 = Instant::now();
     let _cs = h.apply_page_delta(SQLITE_PAGE_SIZE, 2000, &pages).unwrap();
-    println!("BENCH overlay_2000_pages_apply_delta: {:?}", t0.elapsed());
+    println!("BENCH end_to_end_apply_delta_2000_pages: {:?}", t0.elapsed());
+
+    // 1b. Overlay-backed SQLite write transaction (many dirty pages buffered in overlay)
+    let h = fresh_handle();
+    h.migrate(MIGRATIONS).unwrap();
+    let blob = "x".repeat(3000);
+    let t0 = Instant::now();
+    h.update(|conn| {
+        let mut stmt = conn.prepare("INSERT INTO bench(k, v) VALUES (?1, ?2)")?;
+        for i in 0..500_u64 {
+            let k = format!("ov{i:06}");
+            stmt.execute_text_text(&k, &blob)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    println!("BENCH overlay_tx_500_large_rows: {:?}", t0.elapsed());
 
     // 2. Sparse/zero-masked checksum (2000 pages, only page 1 and 2000 non-zero)
     let h = fresh_handle();

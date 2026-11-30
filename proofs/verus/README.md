@@ -73,6 +73,6 @@ Rust API 形状と CI guard で補う前提であり、Verus 単独では証明�
 | --- | --- | --- |
 | T3 dirty page fixed offset | `in_place_commit.rs` | stable blob dirty-offset tests |
 | T4 existing-capacity no growth | `in_place_commit.rs` | Rust repeated update, PocketIC/local `bench_capacity_growth_guard` |
-| T5 zero extent truncate | `in_place_commit.rs` normalized truncate and publish-failure model; external-body zero extent lemmas are trusted | zero extent limit, independent normalizer property tests, normalized merge, and truncate roundtrip tests |
+| T5 zero extent truncate | `in_place_commit.rs` normalized truncate and publish-failure model (all zero-extent lemmas formally proved by structural induction; zero trusted axioms) | zero extent limit, independent normalizer property tests, normalized merge, and truncate roundtrip tests |
 | T6 compact no-op | `compact_model.rs` no-op plus v8 stats false recommendation | compact resource no-op tests |
 | T7 import exception / checksum mismatch | `import_state_machine.rs` logical image, schema reset, and staging high-water model | failed import, checksum mismatch, and cross-version tests |

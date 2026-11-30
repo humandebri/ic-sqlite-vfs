@@ -273,6 +273,61 @@ fn pbt_cached_statement_reuse_after_errors() {
         .unwrap();
 }
 
+/// Borrowed-binding fast path (`execute_text_text`) must clean up and remain
+/// reusable on the same prepared statement after a duplicate-key constraint error.
+#[test]
+#[serial]
+fn pbt_prepared_statement_execute_text_text_reuse_after_constraint_error() {
+    let mut runner = TestRunner::new(Config {
+        cases: 24,
+        ..Config::default()
+    });
+    let strategy = proptest::collection::vec((0_u8..6, "[a-z0-9_-]{1,24}"), 2..=24);
+    runner
+        .run(&strategy, |ops| {
+            let h = fresh_handle();
+            h.update(|c| {
+                c.execute_batch("CREATE TABLE kv_text(k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            })
+            .unwrap();
+            let mut model: BTreeMap<String, String> = BTreeMap::new();
+
+            h.update(|c| {
+                let mut stmt = c.prepare("INSERT INTO kv_text(k, v) VALUES (?1, ?2)")?;
+                for (key_id, val) in ops {
+                    let k = format!("k{key_id}");
+                    let res = stmt.execute_text_text(&k, &val);
+                    if model.contains_key(&k) {
+                        assert!(matches!(res, Err(DbError::Constraint(_))));
+                    } else {
+                        res?;
+                        model.insert(k, val);
+                    }
+                }
+                // Explicit sequence: insert fresh key, duplicate-key error, then another fresh key.
+                stmt.execute_text_text("fresh_a", "val_a")?;
+                model.insert("fresh_a".to_string(), "val_a".to_string());
+                let dup = stmt.execute_text_text("fresh_a", "val_dup");
+                assert!(matches!(dup, Err(DbError::Constraint(_))));
+                stmt.execute_text_text("fresh_b", "val_b")?;
+                model.insert("fresh_b".to_string(), "val_b".to_string());
+                Ok(())
+            })
+            .unwrap();
+
+            h.query(|c| {
+                let mut q = c.prepare("SELECT v FROM kv_text WHERE k = ?1")?;
+                for (k, v) in &model {
+                    assert_eq!(q.query_optional_string_text(k)?, Some(v.clone()));
+                }
+                Ok(())
+            })
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Regression for commits `5a7af00`, `0432376`, `4e41f22` + FNV-1a zero-page folding:
 /// Random sequences of page deltas (sparse writes, truncates, re-extends) must
 /// never expose stale bytes and `db_checksum()` must match brute-force bytewise FNV-1a.
