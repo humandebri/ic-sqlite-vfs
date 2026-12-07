@@ -147,8 +147,16 @@ the same `MemoryId` twice in one Wasm instance returns
 
 The bundled MemoryManager-compatible layout supports `MemoryId` values
 `0..=254`; `255` is reserved internally as the unallocated marker.
+For multi-database canisters that need more than 255 virtual memories, opt in
+to `WideMemoryManager` with `WideMemoryId` (`0..=32767`; `MGW` v1 layout, 6
+metadata pages = 384 KiB). `WideMemoryManager::get` returns the same `DbMemory`
+(`VirtualMemory<DefaultMemoryImpl>`) type so `Db::init` and `DbHandle::init`
+work unchanged. V1 (`MGR`) and Wide (`MGW`) layouts are mutually incompatible
+and cannot be converted in place; force `init_strict` in `post_upgrade` for
+`thread_local!`-initialized managers so a layout mismatch fails the upgrade
+cleanly rather than trapping on the first call after upgrade.
 Per-archive or per-slot databases are therefore a bounded design: one slot uses
-one `MemoryId`, one `DbHandle`, and one SQLite image. The slot catalog
+one `MemoryId` (or `WideMemoryId`), one `DbHandle`, and one SQLite image. The slot catalog
 (`archive_id -> slot_id -> MemoryId`) belongs to the consuming canister and
 must stay stable across upgrades.
 

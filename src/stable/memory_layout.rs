@@ -1,6 +1,7 @@
-//! Shared constants and helpers for the MemoryManager-compatible layout.
+//! Shared constants and helpers for the V1 (`ic-stable-structures` 0.7) and
+//! opt-in Wide (`MGW` v1) MemoryManager layouts.
 //!
-//! Kept separate so the forked manager stays small and the byte format remains
+//! Kept separate so the manager stays small and both byte formats remain
 //! visible in one place.
 
 use crate::config::STABLE_PAGE_SIZE;
@@ -14,17 +15,132 @@ pub(super) const MAX_NUM_BUCKETS: u64 = 32_768;
 pub(super) const BUCKET_SIZE_IN_PAGES: u64 = 128;
 pub(super) const UNALLOCATED_BUCKET_MARKER: u8 = MAX_NUM_MEMORIES;
 pub(super) const BUCKETS_OFFSET_IN_PAGES: u64 = 1;
-pub(super) const BUCKETS_OFFSET_IN_BYTES: u64 = BUCKETS_OFFSET_IN_PAGES * STABLE_PAGE_SIZE;
 pub(super) const HEADER_RESERVED_BYTES: usize = 32;
-pub(super) const HEADER_SIZE: u64 = 3 + 1 + 2 + 2 + HEADER_RESERVED_BYTES as u64 + 255 * 8;
+pub(super) const HEADER_PREFIX_SIZE: u64 = 3 + 1 + 2 + 2 + HEADER_RESERVED_BYTES as u64;
+pub(super) const HEADER_SIZE: u64 = HEADER_PREFIX_SIZE + 255 * 8;
+
+pub(super) const WIDE_MAGIC: &[u8; 3] = b"MGW";
+pub(super) const WIDE_LAYOUT_VERSION: u8 = 1;
+pub(super) const WIDE_MAX_MEMORY_ID: u16 = 32_767;
+pub(super) const WIDE_MAX_NUM_MEMORIES: usize = 32_768;
+pub(super) const WIDE_MAX_NUM_MEMORIES_U64: u64 = 32_768;
+pub(super) const WIDE_UNALLOCATED_BUCKET_MARKER: u16 = u16::MAX;
+pub(super) const WIDE_BUCKET_OWNER_SIZE: u64 = 2;
+pub(super) const WIDE_HEADER_SIZE: u64 = HEADER_PREFIX_SIZE + WIDE_MAX_NUM_MEMORIES_U64 * 8;
+pub(super) const WIDE_BUCKET_ALLOCATIONS_SIZE: u64 = MAX_NUM_BUCKETS * WIDE_BUCKET_OWNER_SIZE;
+pub(super) const WIDE_BUCKET_ALLOCATIONS_END: u64 = WIDE_HEADER_SIZE + WIDE_BUCKET_ALLOCATIONS_SIZE;
+pub(super) const WIDE_BUCKETS_OFFSET_IN_PAGES: u64 =
+    WIDE_BUCKET_ALLOCATIONS_END.div_ceil(STABLE_PAGE_SIZE);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MemoryLayoutKind {
+    V1,
+    Wide,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LayoutSpec {
+    pub(super) kind: MemoryLayoutKind,
+    pub(super) magic: &'static [u8; 3],
+    pub(super) layout_version: u8,
+    pub(super) max_num_memories: usize,
+    pub(super) max_num_buckets: u64,
+    pub(super) owner_size: u64,
+    pub(super) unallocated_marker: u16,
+    pub(super) header_size: u64,
+    pub(super) bucket_allocations_size: u64,
+    pub(super) buckets_offset_in_pages: u64,
+}
+
+pub(super) const V1_LAYOUT: LayoutSpec = LayoutSpec {
+    kind: MemoryLayoutKind::V1,
+    magic: MAGIC,
+    layout_version: LAYOUT_VERSION,
+    max_num_memories: MAX_NUM_MEMORIES as usize,
+    max_num_buckets: MAX_NUM_BUCKETS,
+    owner_size: 1,
+    unallocated_marker: UNALLOCATED_BUCKET_MARKER as u16,
+    header_size: HEADER_SIZE,
+    bucket_allocations_size: MAX_NUM_BUCKETS,
+    buckets_offset_in_pages: BUCKETS_OFFSET_IN_PAGES,
+};
+
+pub(super) const WIDE_LAYOUT: LayoutSpec = LayoutSpec {
+    kind: MemoryLayoutKind::Wide,
+    magic: WIDE_MAGIC,
+    layout_version: WIDE_LAYOUT_VERSION,
+    max_num_memories: WIDE_MAX_NUM_MEMORIES,
+    max_num_buckets: MAX_NUM_BUCKETS,
+    owner_size: WIDE_BUCKET_OWNER_SIZE,
+    unallocated_marker: WIDE_UNALLOCATED_BUCKET_MARKER,
+    header_size: WIDE_HEADER_SIZE,
+    bucket_allocations_size: WIDE_BUCKET_ALLOCATIONS_SIZE,
+    buckets_offset_in_pages: WIDE_BUCKETS_OFFSET_IN_PAGES,
+};
+
+impl LayoutSpec {
+    pub(super) const fn buckets_offset_in_bytes(self) -> u64 {
+        self.buckets_offset_in_pages * STABLE_PAGE_SIZE
+    }
+
+    pub(super) const fn memory_size_offset(self, id: u16) -> u64 {
+        HEADER_PREFIX_SIZE + (id as u64) * 8
+    }
+
+    pub(super) const fn bucket_allocations_address(self, id: BucketId) -> u64 {
+        self.header_size + (id.0 as u64) * self.owner_size
+    }
+
+    pub(super) fn encode_owner(self, owner: u16, dst: &mut [u8; 2]) -> usize {
+        if self.owner_size == 1 {
+            dst[0] = u8::try_from(owner).expect("v1 bucket owner fits u8");
+            1
+        } else {
+            *dst = owner.to_le_bytes();
+            2
+        }
+    }
+
+    pub(super) fn decode_owner(self, bytes: &[u8]) -> u16 {
+        if self.owner_size == 1 {
+            u16::from(bytes[0])
+        } else {
+            u16::from_le_bytes(
+                bytes
+                    .try_into()
+                    .expect("wide bucket owner field has 2 bytes"),
+            )
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MemoryId(pub(super) u8);
 
 impl MemoryId {
     pub const fn new(id: u8) -> Self {
-        assert!(id != UNALLOCATED_BUCKET_MARKER);
+        assert!(
+            id != UNALLOCATED_BUCKET_MARKER,
+            "MemoryId must be in 0..=254"
+        );
         Self(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct WideMemoryId(pub(super) u16);
+
+impl WideMemoryId {
+    pub const fn new(id: u16) -> Self {
+        assert!(
+            id <= WIDE_MAX_MEMORY_ID,
+            "WideMemoryId must be in 0..=32767"
+        );
+        Self(id)
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0
     }
 }
 
@@ -76,10 +192,6 @@ impl BucketCache {
         self.bucket.set(bucket);
         self.real_address.set(real_address);
     }
-}
-
-pub(super) fn bucket_allocations_address(id: BucketId) -> u64 {
-    HEADER_SIZE + u64::from(id.0)
 }
 
 pub(super) fn virtual_segment_contains(

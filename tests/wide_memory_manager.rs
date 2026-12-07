@@ -1,0 +1,490 @@
+use ic_sqlite_vfs::config::STABLE_PAGE_SIZE;
+use ic_sqlite_vfs::test_support::Memory;
+use ic_sqlite_vfs::{
+    DbHandle, DefaultMemoryImpl, MemoryId, MemoryManager, MemoryManagerInitError, WideMemoryId,
+    WideMemoryManager,
+};
+use proptest::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+const WIDE_MAGIC: &[u8; 3] = b"MGW";
+const WIDE_LAYOUT_VERSION: u8 = 1;
+const MAX_MEMORY_ID: u16 = 32_767;
+const MAX_NUM_MEMORIES: usize = 32_768;
+const MAX_NUM_BUCKETS: usize = 32_768;
+const UNALLOCATED_BUCKET_MARKER: u16 = u16::MAX;
+const HEADER_PREFIX_SIZE: usize = 3 + 1 + 2 + 2 + 32;
+const HEADER_SIZE: usize = HEADER_PREFIX_SIZE + MAX_NUM_MEMORIES * 8;
+const BUCKET_OWNER_SIZE: usize = 2;
+const BUCKET_ALLOCATIONS_SIZE: usize = MAX_NUM_BUCKETS * BUCKET_OWNER_SIZE;
+const METADATA_PAGES: u64 = 6;
+const FIRST_BUCKET_OFFSET: u64 = METADATA_PAGES * STABLE_PAGE_SIZE;
+
+fn build_wide_image(
+    total_pages: u64,
+    allocated_buckets: u16,
+    bucket_size_in_pages: u16,
+    memory_sizes: &[(u16, u64)],
+    owners: &[(usize, u16)],
+) -> DefaultMemoryImpl {
+    let backing = DefaultMemoryImpl::default();
+    assert_eq!(Memory::grow(&backing, total_pages), 0);
+
+    let mut prefix = [0_u8; HEADER_PREFIX_SIZE];
+    prefix[0..3].copy_from_slice(WIDE_MAGIC);
+    prefix[3] = WIDE_LAYOUT_VERSION;
+    prefix[4..6].copy_from_slice(&allocated_buckets.to_le_bytes());
+    prefix[6..8].copy_from_slice(&bucket_size_in_pages.to_le_bytes());
+    backing.write(0, &prefix);
+
+    for &(id, pages) in memory_sizes {
+        let offset = HEADER_PREFIX_SIZE as u64 + u64::from(id) * 8;
+        backing.write(offset, &pages.to_le_bytes());
+    }
+
+    if total_pages >= METADATA_PAGES {
+        let mut table = vec![0_u8; BUCKET_ALLOCATIONS_SIZE];
+        for slot in table.chunks_exact_mut(BUCKET_OWNER_SIZE) {
+            slot.copy_from_slice(&UNALLOCATED_BUCKET_MARKER.to_le_bytes());
+        }
+        for &(bucket, owner) in owners {
+            let offset = bucket * BUCKET_OWNER_SIZE;
+            table[offset..offset + BUCKET_OWNER_SIZE].copy_from_slice(&owner.to_le_bytes());
+        }
+        backing.write(HEADER_SIZE as u64, &table);
+    }
+
+    backing
+}
+
+#[test]
+fn wide_layout_exact_byte_representation_and_endianness() {
+    let backing = DefaultMemoryImpl::default();
+    let manager = WideMemoryManager::init_with_bucket_size(backing.clone(), 1);
+
+    let m_low = manager.get(WideMemoryId::new(0x0100));
+    let m_high = manager.get(WideMemoryId::new(MAX_MEMORY_ID));
+
+    assert_eq!(m_low.grow(1), 0);
+    assert_eq!(m_high.grow(1), 0);
+    m_low.write(0, b"LOW!");
+    m_high.write(STABLE_PAGE_SIZE - 4, b"HIGH");
+
+    // 6 metadata pages + 2 data buckets (1 page each).
+    assert_eq!(backing.size(), METADATA_PAGES + 2);
+
+    // Verify independent header bytes.
+    let mut prefix = [0_u8; HEADER_PREFIX_SIZE];
+    backing.read(0, &mut prefix);
+    assert_eq!(&prefix[0..3], b"MGW");
+    assert_eq!(prefix[3], 1);
+    assert_eq!(u16::from_le_bytes([prefix[4], prefix[5]]), 2);
+    assert_eq!(u16::from_le_bytes([prefix[6], prefix[7]]), 1);
+    assert_eq!(&prefix[8..40], &[0_u8; 32]);
+
+    // Verify memory size slots at exact little-endian offsets.
+    let mut size_bytes = [0_u8; 8];
+    backing.read(HEADER_PREFIX_SIZE as u64 + 0x0100 * 8, &mut size_bytes);
+    assert_eq!(u64::from_le_bytes(size_bytes), 1);
+    backing.read(
+        HEADER_PREFIX_SIZE as u64 + u64::from(MAX_MEMORY_ID) * 8,
+        &mut size_bytes,
+    );
+    assert_eq!(u64::from_le_bytes(size_bytes), 1);
+
+    // Verify owner table entries (0x0100, 0x7fff, 0xffff, last bucket 0xffff).
+    let mut owner_bytes = [0_u8; 2];
+    backing.read(HEADER_SIZE as u64, &mut owner_bytes);
+    assert_eq!(u16::from_le_bytes(owner_bytes), 0x0100);
+    backing.read(HEADER_SIZE as u64 + 2, &mut owner_bytes);
+    assert_eq!(u16::from_le_bytes(owner_bytes), 0x7fff);
+    backing.read(HEADER_SIZE as u64 + 4, &mut owner_bytes);
+    assert_eq!(u16::from_le_bytes(owner_bytes), 0xffff);
+    backing.read(
+        HEADER_SIZE as u64 + (MAX_NUM_BUCKETS as u64 - 1) * 2,
+        &mut owner_bytes,
+    );
+    assert_eq!(u16::from_le_bytes(owner_bytes), 0xffff);
+
+    // Verify data starts at exact page 6 (393,216 bytes).
+    let mut data = [0_u8; 4];
+    backing.read(FIRST_BUCKET_OFFSET, &mut data);
+    assert_eq!(&data, b"LOW!");
+    backing.read(FIRST_BUCKET_OFFSET + 2 * STABLE_PAGE_SIZE - 4, &mut data);
+    assert_eq!(&data, b"HIGH");
+
+    // Reload and verify.
+    let reloaded = WideMemoryManager::init_strict(backing).expect("valid wide layout");
+    let mut out = [0_u8; 4];
+    reloaded.get(WideMemoryId::new(0x0100)).read(0, &mut out);
+    assert_eq!(&out, b"LOW!");
+    reloaded
+        .get(WideMemoryId::new(MAX_MEMORY_ID))
+        .read(STABLE_PAGE_SIZE - 4, &mut out);
+    assert_eq!(&out, b"HIGH");
+}
+
+#[test]
+fn v1_and_wide_strict_init_reject_each_other_without_mutation() {
+    let v1_backing = DefaultMemoryImpl::default();
+    let v1_mgr = MemoryManager::init_with_bucket_size(v1_backing.clone(), 1);
+    assert_eq!(v1_mgr.get(MemoryId::new(0)).grow(1), 0);
+    v1_mgr.get(MemoryId::new(0)).write(0, b"v1-data");
+    let v1_pages_before = v1_backing.size();
+
+    assert!(matches!(
+        WideMemoryManager::init_strict(v1_backing.clone()),
+        Err(MemoryManagerInitError::NonMemoryManagerLayout)
+    ));
+    assert_eq!(v1_backing.size(), v1_pages_before);
+
+    let wide_backing = DefaultMemoryImpl::default();
+    let wide_mgr = WideMemoryManager::init_with_bucket_size(wide_backing.clone(), 1);
+    assert_eq!(wide_mgr.get(WideMemoryId::new(300)).grow(1), 0);
+    wide_mgr.get(WideMemoryId::new(300)).write(0, b"wide-data");
+    let wide_pages_before = wide_backing.size();
+
+    assert!(matches!(
+        MemoryManager::init_strict(wide_backing.clone()),
+        Err(MemoryManagerInitError::NonMemoryManagerLayout)
+    ));
+    assert_eq!(wide_backing.size(), wide_pages_before);
+}
+
+#[test]
+fn wide_reports_unsupported_version_even_on_single_page_image() {
+    let backing = DefaultMemoryImpl::default();
+    assert_eq!(Memory::grow(&backing, 1), 0);
+    backing.write(0, &[b'M', b'G', b'W', 2, 0, 0, 1, 0]);
+
+    let err = match WideMemoryManager::init_strict(backing) {
+        Ok(_) => panic!("expected unsupported version error"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        MemoryManagerInitError::InvalidLayout(message) if message.contains("Unsupported version")
+    ));
+}
+
+#[test]
+fn wide_metadata_page_truncation_boundaries_with_zero_allocated_buckets() {
+    for truncated_pages in [4_u64, 5_u64] {
+        let backing = build_wide_image(truncated_pages, 0, 1, &[], &[]);
+        let err = match WideMemoryManager::init_strict(backing) {
+            Ok(_) => panic!("expected truncated error for {truncated_pages} pages"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            MemoryManagerInitError::InvalidLayout(message)
+                if message.contains("backing memory truncated")
+        ));
+    }
+
+    let valid_backing = build_wide_image(METADATA_PAGES, 0, 1, &[], &[]);
+    assert!(WideMemoryManager::init_strict(valid_backing).is_ok());
+}
+
+#[test]
+fn wide_rejects_reserved_owner_in_strict_and_non_strict_init() {
+    let backing = build_wide_image(METADATA_PAGES + 1, 1, 1, &[(0, 1)], &[(0, 32_768)]);
+    let err = match WideMemoryManager::init_strict(backing.clone()) {
+        Ok(_) => panic!("expected reserved owner error"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        MemoryManagerInitError::InvalidLayout(message) if message.contains("reserved owner")
+    ));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = WideMemoryManager::init(backing);
+    }))
+    .is_err();
+    assert!(panicked);
+}
+
+#[test]
+#[should_panic(expected = "WideMemoryId must be in 0..=32767")]
+fn wide_memory_id_rejects_reserved_value() {
+    let _ = WideMemoryId::new(32_768);
+}
+
+#[derive(Clone)]
+struct CountingMemory {
+    inner: DefaultMemoryImpl,
+    write_calls: Rc<Cell<usize>>,
+    write_bytes: Rc<Cell<usize>>,
+}
+
+impl Memory for CountingMemory {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn grow(&self, pages: u64) -> i64 {
+        self.inner.grow(pages)
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) {
+        self.inner.read(offset, dst);
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) {
+        self.write_calls.set(self.write_calls.get() + 1);
+        self.write_bytes.set(self.write_bytes.get() + src.len());
+        self.inner.write(offset, src);
+    }
+}
+
+#[test]
+fn wide_grow_zero_is_noop_and_grow_uses_targeted_partial_writes() {
+    let write_calls = Rc::new(Cell::new(0));
+    let write_bytes = Rc::new(Cell::new(0));
+    let raw = CountingMemory {
+        inner: DefaultMemoryImpl::default(),
+        write_calls: Rc::clone(&write_calls),
+        write_bytes: Rc::clone(&write_bytes),
+    };
+    let manager = WideMemoryManager::init_with_bucket_size(raw, 4);
+    let mem = manager.get(WideMemoryId::new(1024));
+
+    // Reset counters after initialization.
+    write_calls.set(0);
+    write_bytes.set(0);
+
+    // grow(0) must do zero writes.
+    assert_eq!(mem.grow(0), 0);
+    assert_eq!(write_calls.get(), 0);
+    assert_eq!(write_bytes.get(), 0);
+
+    // First bucket-allocating grow: 2B owner + 8B size + 2B allocated_buckets = 12 bytes total.
+    assert_eq!(mem.grow(1), 0);
+    assert_eq!(write_bytes.get(), 12);
+
+    // In-bucket grow (1 -> 2 pages within 4-page bucket): only 8B size write!
+    write_calls.set(0);
+    write_bytes.set(0);
+    assert_eq!(mem.grow(1), 1);
+    assert_eq!(write_calls.get(), 1);
+    assert_eq!(write_bytes.get(), 8);
+}
+
+#[derive(Clone, Default)]
+struct SparseMemory {
+    pages: Rc<RefCell<u64>>,
+    chunks: Rc<RefCell<BTreeMap<u64, Vec<u8>>>>,
+}
+
+impl SparseMemory {
+    const CHUNK_SIZE: u64 = 4096;
+}
+
+impl Memory for SparseMemory {
+    fn size(&self) -> u64 {
+        *self.pages.borrow()
+    }
+
+    fn grow(&self, pages: u64) -> i64 {
+        let mut current = self.pages.borrow_mut();
+        let prev = *current;
+        let Some(next) = prev.checked_add(pages) else {
+            return -1;
+        };
+        *current = next;
+        prev as i64
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) {
+        let chunks = self.chunks.borrow();
+        let mut remaining = dst.len();
+        let mut cursor = offset;
+        let mut dst_off = 0;
+        while remaining > 0 {
+            let chunk_idx = cursor / Self::CHUNK_SIZE;
+            let chunk_off = (cursor % Self::CHUNK_SIZE) as usize;
+            let take = remaining.min(Self::CHUNK_SIZE as usize - chunk_off);
+            if let Some(chunk) = chunks.get(&chunk_idx) {
+                dst[dst_off..dst_off + take].copy_from_slice(&chunk[chunk_off..chunk_off + take]);
+            } else {
+                dst[dst_off..dst_off + take].fill(0);
+            }
+            cursor += take as u64;
+            dst_off += take;
+            remaining -= take;
+        }
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) {
+        let mut chunks = self.chunks.borrow_mut();
+        let mut remaining = src.len();
+        let mut cursor = offset;
+        let mut src_off = 0;
+        while remaining > 0 {
+            let chunk_idx = cursor / Self::CHUNK_SIZE;
+            let chunk_off = (cursor % Self::CHUNK_SIZE) as usize;
+            let take = remaining.min(Self::CHUNK_SIZE as usize - chunk_off);
+            let chunk = chunks
+                .entry(chunk_idx)
+                .or_insert_with(|| vec![0_u8; Self::CHUNK_SIZE as usize]);
+            chunk[chunk_off..chunk_off + take].copy_from_slice(&src[src_off..src_off + take]);
+            cursor += take as u64;
+            src_off += take;
+            remaining -= take;
+        }
+    }
+}
+
+#[test]
+fn wide_allocates_exact_32768th_bucket_and_rejects_32769th_without_side_effects() {
+    let sparse = SparseMemory::default();
+    let manager = WideMemoryManager::init_with_bucket_size(sparse.clone(), 1);
+
+    // Allocate 32,767 buckets on ID 0, then the 32,768th bucket on ID 32,767.
+    let first = manager.get(WideMemoryId::new(0));
+    assert_eq!(first.grow(32_767), 0);
+
+    let last = manager.get(WideMemoryId::new(MAX_MEMORY_ID));
+    assert_eq!(last.grow(1), 0);
+    last.write(0, b"LAST");
+
+    let pages_at_limit = sparse.size();
+    // 32,769th bucket must fail with -1 and leave state intact.
+    assert_eq!(last.grow(1), -1);
+    assert_eq!(last.size(), 1);
+    assert_eq!(sparse.size(), pages_at_limit);
+
+    // Reload from sparse backing and verify.
+    let reloaded = WideMemoryManager::init_strict(sparse).expect("reload at max buckets");
+    let mut out = [0_u8; 4];
+    reloaded
+        .get(WideMemoryId::new(MAX_MEMORY_ID))
+        .read(0, &mut out);
+    assert_eq!(&out, b"LAST");
+}
+
+#[test]
+fn db_handle_works_with_wide_memory_manager() {
+    let backing = DefaultMemoryImpl::default();
+    let manager = WideMemoryManager::init_strict_with_bucket_size(backing, 4)
+        .expect("init wide memory manager");
+    let mem_a = manager.get(WideMemoryId::new(300));
+    let mem_b = manager.get(WideMemoryId::new(MAX_MEMORY_ID));
+
+    let db_a = DbHandle::init(mem_a).expect("init db_a on wide id 300");
+    let db_b = DbHandle::init(mem_b).expect("init db_b on wide id 32767");
+
+    db_a.update(|conn| {
+        conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('from-300');")
+    })
+    .expect("write db_a");
+    db_b.update(|conn| {
+        conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('from-32767');")
+    })
+    .expect("write db_b");
+
+    let val_a: String = db_a
+        .query(|conn| conn.query_row("SELECT v FROM t", &[], |row| row.get(0)))
+        .expect("read db_a");
+    let val_b: String = db_b
+        .query(|conn| conn.query_row("SELECT v FROM t", &[], |row| row.get(0)))
+        .expect("read db_b");
+
+    assert_eq!(val_a, "from-300");
+    assert_eq!(val_b, "from-32767");
+}
+
+#[derive(Clone, Debug)]
+enum WideOp {
+    Grow {
+        slot: usize,
+        pages: u64,
+    },
+    Write {
+        slot: usize,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Read {
+        slot: usize,
+        offset: u64,
+        len: usize,
+    },
+}
+
+fn wide_op_strategy() -> impl Strategy<Value = WideOp> {
+    prop_oneof![
+        (0usize..4, 0u64..=3).prop_map(|(slot, pages)| WideOp::Grow { slot, pages }),
+        (
+            0usize..4,
+            0u64..(4 * STABLE_PAGE_SIZE),
+            prop::collection::vec(any::<u8>(), 0..=128)
+        )
+            .prop_map(|(slot, offset, data)| WideOp::Write { slot, offset, data }),
+        (0usize..4, 0u64..(4 * STABLE_PAGE_SIZE), 0usize..=128)
+            .prop_map(|(slot, offset, len)| WideOp::Read { slot, offset, len }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn pbt_wide_memory_manager_matches_flat_byte_model_and_reloads(
+        bucket_size in 1u16..=4,
+        ops in prop::collection::vec(wide_op_strategy(), 1..60),
+    ) {
+        let ids = [0_u16, 1, 256, MAX_MEMORY_ID];
+        let backing = DefaultMemoryImpl::default();
+        let manager = WideMemoryManager::init_with_bucket_size(backing.clone(), bucket_size);
+        let vms: Vec<_> = ids.iter().map(|&id| manager.get(WideMemoryId::new(id))).collect();
+        let mut models: Vec<Vec<u8>> = vec![Vec::new(); ids.len()];
+
+        for op in ops {
+            match op {
+                WideOp::Grow { slot, pages } => {
+                    let prev = vms[slot].grow(pages);
+                    let expected_prev = (models[slot].len() as u64 / STABLE_PAGE_SIZE) as i64;
+                    prop_assert_eq!(prev, expected_prev);
+                    let new_len = models[slot].len() + (pages * STABLE_PAGE_SIZE) as usize;
+                    models[slot].resize(new_len, 0);
+                }
+                WideOp::Write { slot, offset, data } => {
+                    let cap = models[slot].len() as u64;
+                    if cap == 0 || data.is_empty() {
+                        continue;
+                    }
+                    let off = offset % cap;
+                    let len = data.len().min((cap - off) as usize);
+                    vms[slot].write(off, &data[..len]);
+                    models[slot][off as usize..off as usize + len].copy_from_slice(&data[..len]);
+                }
+                WideOp::Read { slot, offset, len } => {
+                    let cap = models[slot].len() as u64;
+                    if cap == 0 || len == 0 {
+                        continue;
+                    }
+                    let off = offset % cap;
+                    let actual_len = len.min((cap - off) as usize);
+                    let mut buf = vec![0_u8; actual_len];
+                    vms[slot].read(off, &mut buf);
+                    prop_assert_eq!(&buf[..], &models[slot][off as usize..off as usize + actual_len]);
+                }
+            }
+        }
+
+        let reloaded = WideMemoryManager::init_strict(backing).expect("reload wide manager");
+        for (slot, &id) in ids.iter().enumerate() {
+            let vm = reloaded.get(WideMemoryId::new(id));
+            prop_assert_eq!(vm.size() * STABLE_PAGE_SIZE, models[slot].len() as u64);
+            if !models[slot].is_empty() {
+                let mut buf = vec![0_u8; models[slot].len()];
+                vm.read(0, &mut buf);
+                prop_assert_eq!(&buf[..], &models[slot][..]);
+            }
+        }
+    }
+}
