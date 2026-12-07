@@ -281,6 +281,63 @@ fn wide_grow_post_write_panic_on_allocated_buckets_rolls_back_to_reloadable_imag
     assert_eq!(&out, b"before");
 }
 
+#[derive(Clone)]
+struct AlwaysPanicAfterOffsetMemory {
+    inner: DefaultMemoryImpl,
+    panic_after_offset: Rc<Cell<Option<u64>>>,
+}
+
+impl Memory for AlwaysPanicAfterOffsetMemory {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn grow(&self, pages: u64) -> i64 {
+        self.inner.grow(pages)
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) {
+        self.inner.read(offset, dst);
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) {
+        self.inner.write(offset, src);
+        if self.panic_after_offset.get() == Some(offset) {
+            panic!("persistent panic after write at offset {offset}");
+        }
+    }
+}
+
+#[test]
+fn wide_grow_rollback_continues_restoring_size_and_owners_if_allocated_restore_panics() {
+    let panic_after_offset = Rc::new(Cell::new(None));
+    let raw = AlwaysPanicAfterOffsetMemory {
+        inner: DefaultMemoryImpl::default(),
+        panic_after_offset: Rc::clone(&panic_after_offset),
+    };
+    let manager = WideMemoryManager::init_with_bucket_size(raw.clone(), 2);
+    let mem = manager.get(WideMemoryId::new(501));
+
+    assert_eq!(mem.grow(1), 0);
+    mem.write(0, b"stable");
+
+    // Panic after BOTH the initial offset-4 write AND the rollback offset-4 restore.
+    panic_after_offset.set(Some(4));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = mem.grow(3);
+    }))
+    .is_err());
+    panic_after_offset.set(None);
+
+    let reloaded = WideMemoryManager::init_strict(raw.inner.clone())
+        .expect("rollback must still restore size and owners when offset-4 restore panics");
+    let reloaded_mem = reloaded.get(WideMemoryId::new(501));
+    assert_eq!(reloaded_mem.size(), 1);
+    let mut out = [0_u8; 6];
+    reloaded_mem.read(0, &mut out);
+    assert_eq!(&out, b"stable");
+}
+
 #[test]
 fn wide_rejects_last_size_slot_overflow_and_last_owner_chunk_corruption() {
     let overflow_backing =

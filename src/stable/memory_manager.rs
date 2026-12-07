@@ -552,18 +552,22 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
         if self.committed || !std::thread::panicking() {
             return;
         }
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if self.allocated_written {
+        if self.allocated_written {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 write_growing(self.memory, 4, &self.old_allocated.to_le_bytes());
-            }
-            if self.size_written {
+            }));
+        }
+        if self.size_written {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 write_growing(
                     self.memory,
                     self.spec.memory_size_offset(self.id),
                     &self.old_size.to_le_bytes(),
                 );
-            }
-            if self.owners_written && self.bucket_count > 0 {
+            }));
+        }
+        if self.owners_written && self.bucket_count > 0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 write_fill_bytes(
                     self.memory,
                     self.spec
@@ -571,8 +575,8 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
                     u64::from(self.bucket_count) * self.spec.owner_size,
                     true,
                 );
-            }
-        }));
+            }));
+        }
     }
 }
 
