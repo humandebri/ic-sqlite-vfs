@@ -221,7 +221,8 @@ src/lib.rs:pub mod config;
 src/lib.rs:pub mod db;
 src/lib.rs:pub use db::{Db, DbError, DbHandle};
 src/lib.rs:pub use stable::memory::{DbMemory, StableMemoryError};
-src/lib.rs:pub use stable::memory_manager::{
+src/lib.rs:pub use stable::memory_manager::{MemoryId, MemoryManager, MemoryManagerInitError};
+src/lib.rs:pub use stable::memory_manager::{WideMemoryId, WideMemoryManager};
 src/lib.rs:pub use stable::raw_memory::{DefaultMemoryImpl, Memory};
 src/stable/memory.rs:AlreadyInitialized,
 src/stable/memory.rs:ChecksumMismatch { expected: u64, actual: u64 },

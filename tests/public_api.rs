@@ -18,12 +18,14 @@ use ic_sqlite_vfs::db::transaction::UpdateConnection;
 use ic_sqlite_vfs::db::value::{to_sql_ref, Null, ToSql, Value, NULL};
 use ic_sqlite_vfs::{
     named_params, params, Db, DbError, DbHandle, DbMemory, DefaultMemoryImpl, MemoryId,
-    MemoryManager, MemoryManagerInitError, StableMemoryError,
+    MemoryManager, MemoryManagerInitError, StableMemoryError, WideMemoryId, WideMemoryManager,
 };
 
 #[test]
 fn documented_public_api_surface_compiles() {
     const SQLITE_MEMORY_ID: MemoryId = MemoryId::new(120);
+    const WIDE_MEMORY_ID: WideMemoryId = WideMemoryId::new(300);
+    const WIDE_MEMORY_RAW: u16 = WIDE_MEMORY_ID.get();
     const MIGRATIONS: &[Migration] = &[Migration {
         version: 1,
         sql: "CREATE TABLE kv(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
@@ -39,7 +41,17 @@ fn documented_public_api_surface_compiles() {
         DefaultMemoryImpl,
     ) -> Result<MemoryManager<DefaultMemoryImpl>, MemoryManagerInitError> =
         MemoryManager::init_strict;
+    let _wide_manager: WideMemoryManager<DefaultMemoryImpl> =
+        WideMemoryManager::init(DefaultMemoryImpl::default());
+    let _wide_memory: DbMemory = _wide_manager.get(WIDE_MEMORY_ID);
+    let _wide_strict_init: fn(
+        DefaultMemoryImpl,
+    ) -> Result<
+        WideMemoryManager<DefaultMemoryImpl>,
+        MemoryManagerInitError,
+    > = WideMemoryManager::init_strict;
     let _memory_id = SQLITE_MEMORY_ID;
+    let _wide_memory_raw = WIDE_MEMORY_RAW;
     let _migrations = MIGRATIONS;
 
     let blob = vec![0_u8, 1, 2];

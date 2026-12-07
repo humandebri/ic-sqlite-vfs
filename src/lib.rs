@@ -32,9 +32,8 @@ pub mod test_support;
 
 pub use db::{Db, DbError, DbHandle};
 pub use stable::memory::{DbMemory, StableMemoryError};
-pub use stable::memory_manager::{
-    MemoryId, MemoryManager, MemoryManagerInitError, WideMemoryId, WideMemoryManager,
-};
+pub use stable::memory_manager::{MemoryId, MemoryManager, MemoryManagerInitError};
+pub use stable::memory_manager::{WideMemoryId, WideMemoryManager};
 pub use stable::raw_memory::{DefaultMemoryImpl, Memory};
 
 #[macro_export]
