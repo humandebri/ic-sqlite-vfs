@@ -99,10 +99,10 @@ generate_reexported_snapshot() {
     }
     {
       line = $0
-      if (line ~ /^[[:space:]]*pub[[:space:]]+struct[[:space:]]+MemoryId/) {
+      if (line ~ /^[[:space:]]*pub[[:space:]]+struct[[:space:]]+(MemoryId|WideMemoryId)/) {
         print file ":" normalize(line)
       }
-      if (line ~ /^[[:space:]]*pub[[:space:]]+const[[:space:]]+fn[[:space:]]+new[[:space:]]*\(/) {
+      if (line ~ /^[[:space:]]*pub[[:space:]]+const[[:space:]]+fn[[:space:]]+(new|get)[[:space:]]*\(/) {
         print file ":" normalize(line)
       }
     }

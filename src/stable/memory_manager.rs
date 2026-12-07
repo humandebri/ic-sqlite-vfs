@@ -206,6 +206,8 @@ impl<M: Memory> MemoryManagerInner<M> {
         memory.read(0, &mut magic);
         if &magic == spec.magic {
             Self::load(memory, spec)
+        } else if &magic == spec.other_magic() {
+            panic!("incompatible MemoryManager layout magic on existing backing memory");
         } else {
             Self::new(memory, spec, bucket_size_in_pages)
         }
@@ -217,7 +219,7 @@ impl<M: Memory> MemoryManagerInner<M> {
         bucket_size_in_pages: u16,
     ) -> Result<Self, MemoryManagerInitError> {
         if memory.size() == 0 {
-            return Ok(Self::new(memory, spec, bucket_size_in_pages));
+            return Self::try_new(memory, spec, bucket_size_in_pages);
         }
 
         let mut magic = [0_u8; 3];
@@ -229,6 +231,23 @@ impl<M: Memory> MemoryManagerInner<M> {
     }
 
     fn new(memory: M, spec: LayoutSpec, bucket_size_in_pages: u16) -> Self {
+        Self::try_new(memory, spec, bucket_size_in_pages).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn try_new(
+        memory: M,
+        spec: LayoutSpec,
+        bucket_size_in_pages: u16,
+    ) -> Result<Self, MemoryManagerInitError> {
+        let current_pages = memory.size();
+        if current_pages < spec.buckets_offset_in_pages {
+            let needed = spec.buckets_offset_in_pages - current_pages;
+            if memory.grow(needed) < 0 {
+                return Err(MemoryManagerInitError::InvalidLayout(
+                    "backing memory grow failed".to_string(),
+                ));
+            }
+        }
         let manager = Self {
             spec,
             memory,
@@ -238,7 +257,7 @@ impl<M: Memory> MemoryManagerInner<M> {
             memory_buckets: Vec::new(),
         };
         manager.initialize_backing_metadata();
-        manager
+        Ok(manager)
     }
 
     fn initialize_backing_metadata(&self) {
@@ -263,13 +282,6 @@ impl<M: Memory> MemoryManagerInner<M> {
             remaining_alloc_bytes -= aligned_len as u64;
         }
 
-        let mut prefix = [0_u8; HEADER_PREFIX_SIZE as usize];
-        prefix[0..3].copy_from_slice(self.spec.magic);
-        prefix[3] = self.spec.layout_version;
-        prefix[4..6].copy_from_slice(&self.allocated_buckets.to_le_bytes());
-        prefix[6..8].copy_from_slice(&self.bucket_size_in_pages.to_le_bytes());
-        write_growing(&self.memory, 0, &prefix);
-
         let zero_chunk = [0_u8; INIT_CHUNK_BYTES];
         let mut remaining_size_bytes = self.spec.header_size - HEADER_PREFIX_SIZE;
         let mut size_offset = HEADER_PREFIX_SIZE;
@@ -280,6 +292,17 @@ impl<M: Memory> MemoryManagerInner<M> {
             size_offset += chunk_len as u64;
             remaining_size_bytes -= chunk_len as u64;
         }
+
+        // Write header fields after offset 4 first, then publish magic+version last.
+        let mut header_tail = [0_u8; HEADER_PREFIX_SIZE as usize - 4];
+        header_tail[0..2].copy_from_slice(&self.allocated_buckets.to_le_bytes());
+        header_tail[2..4].copy_from_slice(&self.bucket_size_in_pages.to_le_bytes());
+        write_growing(&self.memory, 4, &header_tail);
+
+        let mut magic_and_version = [0_u8; 4];
+        magic_and_version[0..3].copy_from_slice(self.spec.magic);
+        magic_and_version[3] = self.spec.layout_version;
+        write_growing(&self.memory, 0, &magic_and_version);
     }
 
     fn load(memory: M, spec: LayoutSpec) -> Self {
@@ -395,40 +418,35 @@ impl<M: Memory> MemoryManagerInner<M> {
         }
 
         let old_allocated = self.allocated_buckets;
-        let old_bucket_len = memory_bucket.len();
+        let target_allocated =
+            u16::try_from(target_allocated_buckets).expect("allocated bucket count fits u16");
         let mut rollback = AllocationRollback {
             spec: self.spec,
-            memory: std::ptr::addr_of!(self.memory),
-            allocated_buckets_ptr: std::ptr::addr_of_mut!(self.allocated_buckets),
-            memory_bucket_ptr: std::ptr::addr_of_mut!(self.memory_buckets[id_index]),
-            memory_size_ptr: std::ptr::addr_of_mut!(self.memory_sizes_in_pages[id_index]),
+            memory: &self.memory,
             id,
             old_allocated,
-            old_bucket_len,
             old_size,
             buckets: rollback_buckets,
             size_written: false,
+            allocated_written: false,
             committed: false,
-            _memory: std::marker::PhantomData,
         };
         let mut owner_bytes = [0_u8; 2];
         let owner_len = self.spec.encode_owner(id, &mut owner_bytes);
+        let mut next_bucket = old_allocated;
         for _ in 0..new_buckets {
-            let bucket = BucketId(self.allocated_buckets);
+            let bucket = BucketId(next_bucket);
             rollback.buckets.push(bucket);
-            self.memory_buckets[id_index].push(bucket);
             write_growing(
                 &self.memory,
                 self.spec.bucket_allocations_address(bucket),
                 &owner_bytes[..owner_len],
             );
-            self.allocated_buckets = self
-                .allocated_buckets
+            next_bucket = next_bucket
                 .checked_add(1)
                 .expect("allocated bucket count overflow");
         }
 
-        self.memory_sizes_in_pages[id_index] = new_size;
         rollback.size_written = true;
         write_growing(
             &self.memory,
@@ -436,9 +454,17 @@ impl<M: Memory> MemoryManagerInner<M> {
             &new_size.to_le_bytes(),
         );
         if new_buckets > 0 {
-            write_growing(&self.memory, 4, &self.allocated_buckets.to_le_bytes());
+            rollback.allocated_written = true;
+            write_growing(&self.memory, 4, &target_allocated.to_le_bytes());
         }
+
+        // All persistent metadata writes succeeded; commit in-memory state infallibly.
         rollback.committed = true;
+        let committed_buckets = std::mem::take(&mut rollback.buckets);
+        drop(rollback);
+        self.memory_buckets[id_index].extend(committed_buckets);
+        self.allocated_buckets = target_allocated;
+        self.memory_sizes_in_pages[id_index] = new_size;
         old_size as i64
     }
 
@@ -544,18 +570,14 @@ impl<M: Memory> MemoryManagerInner<M> {
 
 struct AllocationRollback<'memory, M: Memory> {
     spec: LayoutSpec,
-    memory: *const M,
-    allocated_buckets_ptr: *mut u16,
-    memory_bucket_ptr: *mut Vec<BucketId>,
-    memory_size_ptr: *mut u64,
+    memory: &'memory M,
     id: u16,
     old_allocated: u16,
-    old_bucket_len: usize,
     old_size: u64,
     buckets: Vec<BucketId>,
     size_written: bool,
+    allocated_written: bool,
     committed: bool,
-    _memory: std::marker::PhantomData<&'memory M>,
 }
 
 impl<M: Memory> Drop for AllocationRollback<'_, M> {
@@ -563,30 +585,29 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
         if self.committed || !std::thread::panicking() {
             return;
         }
-        unsafe {
-            *self.allocated_buckets_ptr = self.old_allocated;
-            (*self.memory_bucket_ptr).truncate(self.old_bucket_len);
-            *self.memory_size_ptr = self.old_size;
-        }
-        let memory = unsafe { &*self.memory };
-        if self.size_written {
-            write_growing(
-                memory,
-                self.spec.memory_size_offset(self.id),
-                &self.old_size.to_le_bytes(),
-            );
-        }
-        let mut marker_bytes = [0_u8; 2];
-        let marker_len = self
-            .spec
-            .encode_owner(self.spec.unallocated_marker, &mut marker_bytes);
-        for bucket in self.buckets.iter().copied() {
-            write_growing(
-                memory,
-                self.spec.bucket_allocations_address(bucket),
-                &marker_bytes[..marker_len],
-            );
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.allocated_written {
+                write_growing(self.memory, 4, &self.old_allocated.to_le_bytes());
+            }
+            if self.size_written {
+                write_growing(
+                    self.memory,
+                    self.spec.memory_size_offset(self.id),
+                    &self.old_size.to_le_bytes(),
+                );
+            }
+            let mut marker_bytes = [0_u8; 2];
+            let marker_len = self
+                .spec
+                .encode_owner(self.spec.unallocated_marker, &mut marker_bytes);
+            for bucket in self.buckets.iter().copied() {
+                write_growing(
+                    self.memory,
+                    self.spec.bucket_allocations_address(bucket),
+                    &marker_bytes[..marker_len],
+                );
+            }
+        }));
     }
 }
 

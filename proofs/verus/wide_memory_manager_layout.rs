@@ -111,6 +111,16 @@ proof fn wide_pages_needed_fit_u64(target_buckets: nat, bucket_size_in_pages: na
 {
 }
 
+proof fn wide_pages_needed_bytes_fit_u64(target_buckets: nat, bucket_size_in_pages: nat)
+    by (nonlinear_arith)
+    requires
+        target_buckets <= wide_max_num_buckets(),
+        0 < bucket_size_in_pages <= u16_max(),
+    ensures
+        wide_pages_needed(target_buckets, bucket_size_in_pages) * wasm_page_size() < u64_max(),
+{
+}
+
 proof fn wide_bucket_address_fits_u64(bucket_id: nat, bucket_size_in_pages: nat)
     by (nonlinear_arith)
     requires

@@ -126,31 +126,217 @@ fn wide_layout_exact_byte_representation_and_endianness() {
     assert_eq!(&out, b"HIGH");
 }
 
+fn snapshot_bytes(backing: &DefaultMemoryImpl) -> Vec<u8> {
+    let mut bytes = vec![0_u8; (backing.size() * STABLE_PAGE_SIZE) as usize];
+    backing.read(0, &mut bytes);
+    bytes
+}
+
 #[test]
-fn v1_and_wide_strict_init_reject_each_other_without_mutation() {
+fn v1_and_wide_init_and_strict_init_reject_each_other_without_mutation() {
     let v1_backing = DefaultMemoryImpl::default();
     let v1_mgr = MemoryManager::init_with_bucket_size(v1_backing.clone(), 1);
     assert_eq!(v1_mgr.get(MemoryId::new(0)).grow(1), 0);
     v1_mgr.get(MemoryId::new(0)).write(0, b"v1-data");
-    let v1_pages_before = v1_backing.size();
+    let v1_before = snapshot_bytes(&v1_backing);
 
     assert!(matches!(
         WideMemoryManager::init_strict(v1_backing.clone()),
         Err(MemoryManagerInitError::NonMemoryManagerLayout)
     ));
-    assert_eq!(v1_backing.size(), v1_pages_before);
+    assert_eq!(snapshot_bytes(&v1_backing), v1_before);
+
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = WideMemoryManager::init(v1_backing.clone());
+    }))
+    .is_err());
+    assert_eq!(snapshot_bytes(&v1_backing), v1_before);
 
     let wide_backing = DefaultMemoryImpl::default();
     let wide_mgr = WideMemoryManager::init_with_bucket_size(wide_backing.clone(), 1);
     assert_eq!(wide_mgr.get(WideMemoryId::new(300)).grow(1), 0);
     wide_mgr.get(WideMemoryId::new(300)).write(0, b"wide-data");
-    let wide_pages_before = wide_backing.size();
+    let wide_before = snapshot_bytes(&wide_backing);
 
     assert!(matches!(
         MemoryManager::init_strict(wide_backing.clone()),
         Err(MemoryManagerInitError::NonMemoryManagerLayout)
     ));
-    assert_eq!(wide_backing.size(), wide_pages_before);
+    assert_eq!(snapshot_bytes(&wide_backing), wide_before);
+
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = MemoryManager::init(wide_backing.clone());
+    }))
+    .is_err());
+    assert_eq!(snapshot_bytes(&wide_backing), wide_before);
+}
+
+#[derive(Clone)]
+struct CappedMemory {
+    inner: DefaultMemoryImpl,
+    max_pages: Rc<Cell<u64>>,
+}
+
+impl Memory for CappedMemory {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn grow(&self, pages: u64) -> i64 {
+        let current = self.inner.size();
+        if current.saturating_add(pages) > self.max_pages.get() {
+            return -1;
+        }
+        self.inner.grow(pages)
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) {
+        self.inner.read(offset, dst);
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) {
+        self.inner.write(offset, src);
+    }
+}
+
+#[test]
+fn wide_strict_init_returns_error_when_backing_cannot_grow_and_retries_cleanly() {
+    let max_pages = Rc::new(Cell::new(5));
+    let raw = CappedMemory {
+        inner: DefaultMemoryImpl::default(),
+        max_pages: Rc::clone(&max_pages),
+    };
+
+    let err = match WideMemoryManager::init_strict(raw.clone()) {
+        Ok(_) => panic!("expected grow failure on 5-page cap"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        MemoryManagerInitError::InvalidLayout(message) if message.contains("grow failed")
+    ));
+    assert_eq!(raw.size(), 0);
+
+    max_pages.set(16);
+    let mgr = WideMemoryManager::init_strict(raw).expect("retry strict init after raising cap");
+    assert_eq!(mgr.get(WideMemoryId::new(1000)).size(), 0);
+}
+
+#[derive(Clone)]
+struct PanicAfterWriteMemory {
+    inner: DefaultMemoryImpl,
+    panic_after_offset: Rc<Cell<Option<u64>>>,
+}
+
+impl Memory for PanicAfterWriteMemory {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn grow(&self, pages: u64) -> i64 {
+        self.inner.grow(pages)
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) {
+        self.inner.read(offset, dst);
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) {
+        self.inner.write(offset, src);
+        if self.panic_after_offset.get() == Some(offset) {
+            self.panic_after_offset.set(None);
+            panic!("injected panic after write at offset {offset}");
+        }
+    }
+}
+
+#[test]
+fn wide_grow_post_write_panic_on_allocated_buckets_rolls_back_to_reloadable_image() {
+    let panic_after_offset = Rc::new(Cell::new(None));
+    let raw = PanicAfterWriteMemory {
+        inner: DefaultMemoryImpl::default(),
+        panic_after_offset: Rc::clone(&panic_after_offset),
+    };
+    let manager = WideMemoryManager::init_with_bucket_size(raw.clone(), 2);
+    let mem = manager.get(WideMemoryId::new(500));
+
+    assert_eq!(mem.grow(1), 0);
+    mem.write(0, b"before");
+
+    // Panic AFTER offset 4 (allocated_buckets) has already been written.
+    panic_after_offset.set(Some(4));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = mem.grow(3);
+    }))
+    .is_err());
+
+    // In-memory size and persistent image must both remain valid and reloadable.
+    assert_eq!(mem.size(), 1);
+    let reloaded =
+        WideMemoryManager::init_strict(raw.inner.clone()).expect("image must remain valid");
+    let reloaded_mem = reloaded.get(WideMemoryId::new(500));
+    assert_eq!(reloaded_mem.size(), 1);
+    let mut out = [0_u8; 6];
+    reloaded_mem.read(0, &mut out);
+    assert_eq!(&out, b"before");
+}
+
+#[test]
+fn wide_rejects_last_size_slot_overflow_and_last_owner_chunk_corruption() {
+    let overflow_backing =
+        build_wide_image(METADATA_PAGES, 0, 1, &[(MAX_MEMORY_ID, u64::MAX)], &[]);
+    let err = match WideMemoryManager::init_strict(overflow_backing) {
+        Ok(_) => panic!("expected size overflow error on last ID"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        MemoryManagerInitError::InvalidLayout(message) if message.contains("size overflows bytes")
+    ));
+
+    let corrupt_tail = build_wide_image(METADATA_PAGES, 0, 1, &[], &[(MAX_NUM_BUCKETS - 1, 0)]);
+    let err = match WideMemoryManager::init_strict(corrupt_tail) {
+        Ok(_) => panic!("expected unallocated bucket owner error on last bucket"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        MemoryManagerInitError::InvalidLayout(message)
+            if message.contains("unallocated bucket has owner")
+    ));
+}
+
+#[test]
+fn wide_cross_bucket_writes_with_interleaved_owners_survive_reload() {
+    let backing = DefaultMemoryImpl::default();
+    let manager = WideMemoryManager::init_with_bucket_size(backing.clone(), 1);
+    let a = manager.get(WideMemoryId::new(256));
+    let b = manager.get(WideMemoryId::new(MAX_MEMORY_ID));
+
+    // Interleave bucket allocations: A(bucket 0), B(bucket 1), A(bucket 2), B(bucket 3).
+    assert_eq!(a.grow(1), 0);
+    assert_eq!(b.grow(1), 0);
+    assert_eq!(a.grow(1), 1);
+    assert_eq!(b.grow(1), 1);
+
+    // Write across bucket boundary on both memories.
+    let cross_a: Vec<u8> = (0..128_u8).collect();
+    let cross_b: Vec<u8> = (128..=255_u8).collect();
+    let boundary_off = STABLE_PAGE_SIZE - 64;
+    a.write(boundary_off, &cross_a);
+    b.write(boundary_off, &cross_b);
+
+    let reloaded = WideMemoryManager::init_strict(backing).expect("reload interleaved wide");
+    let mut out_a = vec![0_u8; 128];
+    let mut out_b = vec![0_u8; 128];
+    reloaded
+        .get(WideMemoryId::new(256))
+        .read(boundary_off, &mut out_a);
+    reloaded
+        .get(WideMemoryId::new(MAX_MEMORY_ID))
+        .read(boundary_off, &mut out_b);
+    assert_eq!(out_a, cross_a);
+    assert_eq!(out_b, cross_b);
 }
 
 #[test]

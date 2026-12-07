@@ -79,6 +79,13 @@ pub(super) const WIDE_LAYOUT: LayoutSpec = LayoutSpec {
 };
 
 impl LayoutSpec {
+    pub(super) const fn other_magic(self) -> &'static [u8; 3] {
+        match self.kind {
+            MemoryLayoutKind::V1 => WIDE_MAGIC,
+            MemoryLayoutKind::Wide => MAGIC,
+        }
+    }
+
     pub(super) const fn buckets_offset_in_bytes(self) -> u64 {
         self.buckets_offset_in_pages * STABLE_PAGE_SIZE
     }
@@ -119,10 +126,7 @@ pub struct MemoryId(pub(super) u8);
 
 impl MemoryId {
     pub const fn new(id: u8) -> Self {
-        assert!(
-            id != UNALLOCATED_BUCKET_MARKER,
-            "MemoryId must be in 0..=254"
-        );
+        assert!(id != UNALLOCATED_BUCKET_MARKER);
         Self(id)
     }
 }
