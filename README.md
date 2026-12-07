@@ -20,7 +20,7 @@ stable memory.
 
 ## Status
 
-Repository version: `2.2.0`.
+Repository version: `2.3.0`.
 
 The core VFS, transaction facade, checksum flow, and upgrade persistence tests
 are in place. The repository carries the active `2.x` compatibility contract
@@ -32,6 +32,15 @@ direct `ic-stable-structures` dependency for SQLite storage.
 
 See [docs/API_STABILITY.md](docs/API_STABILITY.md) for the `2.0` compatibility
 contract.
+
+### Additions in 2.3.0
+
+Version `2.3.0` adds the opt-in `WideMemoryManager` and `WideMemoryId` (`u16`,
+`0..=32767`) backend (`MGW` v1 layout) while preserving the V1 `MemoryManager`
+(`u8`, `ic-stable-structures` 0.7 compatible) unchanged, and optimizes
+`MemoryManager` metadata writes and reload validation. See the
+[2.3.0 release notes](docs/RELEASE_2_3_0.md) for details and upgrade
+requirements.
 
 ### Additions in 2.2.0
 
@@ -322,7 +331,7 @@ only for this repository's reference canister.
 
 ```toml
 [dependencies]
-ic-sqlite-vfs = { version = "2.2.0", default-features = false, features = ["sqlite-precompiled"] }
+ic-sqlite-vfs = { version = "2.3.0", default-features = false, features = ["sqlite-precompiled"] }
 ```
 
 `sqlite-precompiled` links the vendored `wasm32-unknown-unknown` SQLite archive
