@@ -1,16 +1,18 @@
-//! Minimal fork of `ic-stable-structures` MemoryManager 0.7 layout.
+//! Bundled V1 (`ic-stable-structures` 0.7 compatible) and opt-in Wide (`MGW` v1)
+//! MemoryManager layouts.
 //!
-//! The fork keeps the existing on-stable-memory format, but removes unrelated
-//! stable data structures from this crate's dependency graph.
+//! V1 keeps exact on-stable-memory compatibility with `ic-stable-structures` 0.7
+//! (`MemoryId` `0..=254`). `WideMemoryManager` is an opt-in layout (`WideMemoryId`
+//! `0..=32767`) using a distinct `MGW` magic so it never collides with V1 or
+//! upstream layouts while returning the same `VirtualMemory<M>` (`DbMemory`).
 
 use crate::config::STABLE_PAGE_SIZE;
-pub use crate::stable::memory_layout::MemoryId;
 use crate::stable::memory_layout::{
-    bucket_allocations_address, write_growing, BucketCache, BucketId, VirtualSegment,
-    BUCKETS_OFFSET_IN_BYTES, BUCKETS_OFFSET_IN_PAGES, BUCKET_SIZE_IN_PAGES, HEADER_RESERVED_BYTES,
-    HEADER_SIZE, LAYOUT_VERSION, MAGIC, MAX_NUM_BUCKETS, MAX_NUM_MEMORIES,
-    UNALLOCATED_BUCKET_MARKER,
+    write_contiguous_owners, write_fill_bytes, write_growing, BucketCache, BucketId, LayoutSpec,
+    MemoryLayoutKind, VirtualSegment, BUCKET_SIZE_IN_PAGES, HEADER_PREFIX_SIZE, V1_LAYOUT,
+    WIDE_LAYOUT,
 };
+pub use crate::stable::memory_layout::{MemoryId, WideMemoryId};
 use crate::stable::memory_manager_validation::{load_validated_layout, try_load_validated_layout};
 use crate::stable::raw_memory::{Memory, MemoryBackendIdentity};
 use std::cell::RefCell;
@@ -19,11 +21,17 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MemoryIdentity {
     backend: MemoryBackendIdentity,
-    id: MemoryId,
+    layout: MemoryLayoutKind,
+    id: u16,
 }
 
 #[derive(Clone)]
 pub struct MemoryManager<M: Memory> {
+    inner: Rc<RefCell<MemoryManagerInner<M>>>,
+}
+
+#[derive(Clone)]
+pub struct WideMemoryManager<M: Memory> {
     inner: Rc<RefCell<MemoryManagerInner<M>>>,
 }
 
@@ -53,6 +61,7 @@ impl<M: Memory> MemoryManager<M> {
         Self {
             inner: Rc::new(RefCell::new(MemoryManagerInner::init(
                 memory,
+                V1_LAYOUT,
                 bucket_size_in_pages,
             ))),
         }
@@ -68,6 +77,7 @@ impl<M: Memory> MemoryManager<M> {
         Ok(Self {
             inner: Rc::new(RefCell::new(MemoryManagerInner::init_strict(
                 memory,
+                V1_LAYOUT,
                 bucket_size_in_pages,
             )?)),
         })
@@ -75,23 +85,73 @@ impl<M: Memory> MemoryManager<M> {
 
     pub fn get(&self, id: MemoryId) -> VirtualMemory<M> {
         VirtualMemory {
-            id,
+            id: u16::from(id.0),
             memory_manager: Rc::clone(&self.inner),
             cache: BucketCache::new(),
         }
     }
 }
+
+impl<M: Memory> WideMemoryManager<M> {
+    pub fn init(memory: M) -> Self {
+        Self::init_with_bucket_size(memory, BUCKET_SIZE_IN_PAGES as u16)
+    }
+
+    pub fn init_strict(memory: M) -> Result<Self, MemoryManagerInitError> {
+        Self::init_strict_with_bucket_size(memory, BUCKET_SIZE_IN_PAGES as u16)
+    }
+
+    pub fn init_with_bucket_size(memory: M, bucket_size_in_pages: u16) -> Self {
+        if bucket_size_in_pages == 0 {
+            panic!("bucket size must be greater than zero");
+        }
+        Self {
+            inner: Rc::new(RefCell::new(MemoryManagerInner::init(
+                memory,
+                WIDE_LAYOUT,
+                bucket_size_in_pages,
+            ))),
+        }
+    }
+
+    pub fn init_strict_with_bucket_size(
+        memory: M,
+        bucket_size_in_pages: u16,
+    ) -> Result<Self, MemoryManagerInitError> {
+        if bucket_size_in_pages == 0 {
+            return Err(MemoryManagerInitError::BucketSizeIsZero);
+        }
+        Ok(Self {
+            inner: Rc::new(RefCell::new(MemoryManagerInner::init_strict(
+                memory,
+                WIDE_LAYOUT,
+                bucket_size_in_pages,
+            )?)),
+        })
+    }
+
+    pub fn get(&self, id: WideMemoryId) -> VirtualMemory<M> {
+        VirtualMemory {
+            id: id.0,
+            memory_manager: Rc::clone(&self.inner),
+            cache: BucketCache::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VirtualMemory<M: Memory> {
-    id: MemoryId,
+    id: u16,
     memory_manager: Rc<RefCell<MemoryManagerInner<M>>>,
     cache: BucketCache,
 }
+
 impl<M: Memory> VirtualMemory<M> {
     pub(crate) fn identity(&self) -> MemoryIdentity {
         let inner = self.memory_manager.borrow();
         MemoryIdentity {
             backend: inner.memory.identity(),
+            layout: inner.spec.kind,
             id: self.id,
         }
     }
@@ -127,86 +187,136 @@ impl<M: Memory> Memory for VirtualMemory<M> {
 
 #[derive(Clone)]
 struct MemoryManagerInner<M: Memory> {
+    spec: LayoutSpec,
     memory: M,
     allocated_buckets: u16,
     bucket_size_in_pages: u16,
-    memory_sizes_in_pages: [u64; MAX_NUM_MEMORIES as usize],
+    memory_sizes_in_pages: Vec<u64>,
     memory_buckets: Vec<Vec<BucketId>>,
 }
+
 impl<M: Memory> MemoryManagerInner<M> {
-    fn init(memory: M, bucket_size_in_pages: u16) -> Self {
+    fn init(memory: M, spec: LayoutSpec, bucket_size_in_pages: u16) -> Self {
         if memory.size() == 0 {
-            return Self::new(memory, bucket_size_in_pages);
+            return Self::new(memory, spec, bucket_size_in_pages);
         }
 
         let mut magic = [0_u8; 3];
         memory.read(0, &mut magic);
-        if &magic == MAGIC {
-            Self::load(memory)
+        if &magic == spec.magic {
+            Self::load(memory, spec)
+        } else if &magic == spec.other_magic() {
+            panic!("incompatible MemoryManager layout magic on existing backing memory");
         } else {
-            Self::new(memory, bucket_size_in_pages)
+            Self::new(memory, spec, bucket_size_in_pages)
         }
     }
 
-    fn init_strict(memory: M, bucket_size_in_pages: u16) -> Result<Self, MemoryManagerInitError> {
+    fn init_strict(
+        memory: M,
+        spec: LayoutSpec,
+        bucket_size_in_pages: u16,
+    ) -> Result<Self, MemoryManagerInitError> {
         if memory.size() == 0 {
-            return Ok(Self::new(memory, bucket_size_in_pages));
+            return Self::try_new(memory, spec, bucket_size_in_pages);
         }
 
         let mut magic = [0_u8; 3];
         memory.read(0, &mut magic);
-        if &magic != MAGIC {
+        if &magic != spec.magic {
             return Err(MemoryManagerInitError::NonMemoryManagerLayout);
         }
-        Self::try_load(memory)
+        Self::try_load(memory, spec)
     }
 
-    fn new(memory: M, bucket_size_in_pages: u16) -> Self {
+    fn new(memory: M, spec: LayoutSpec, bucket_size_in_pages: u16) -> Self {
+        Self::try_new(memory, spec, bucket_size_in_pages).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn try_new(
+        memory: M,
+        spec: LayoutSpec,
+        bucket_size_in_pages: u16,
+    ) -> Result<Self, MemoryManagerInitError> {
+        let current_pages = memory.size();
+        if current_pages < spec.buckets_offset_in_pages {
+            let needed = spec.buckets_offset_in_pages - current_pages;
+            if memory.grow(needed) < 0 {
+                return Err(MemoryManagerInitError::InvalidLayout(
+                    "backing memory grow failed".to_string(),
+                ));
+            }
+        }
         let manager = Self {
+            spec,
             memory,
             allocated_buckets: 0,
             bucket_size_in_pages,
-            memory_sizes_in_pages: [0; MAX_NUM_MEMORIES as usize],
-            memory_buckets: vec![Vec::new(); MAX_NUM_MEMORIES as usize],
+            memory_sizes_in_pages: Vec::new(),
+            memory_buckets: Vec::new(),
         };
-        write_growing(
-            &manager.memory,
-            bucket_allocations_address(BucketId(0)),
-            &[UNALLOCATED_BUCKET_MARKER; MAX_NUM_BUCKETS as usize],
-        );
-        manager.save_header();
-        manager
-    }
-    fn load(memory: M) -> Self {
-        let mut header = vec![0_u8; HEADER_SIZE as usize];
-        memory.read(0, &mut header);
-        assert_eq!(&header[0..3], MAGIC, "Bad magic.");
-        assert_eq!(header[3], LAYOUT_VERSION, "Unsupported version.");
-        let layout = load_validated_layout(&memory, &header);
-        Self::from_loaded(memory, layout)
+        manager.initialize_backing_metadata();
+        Ok(manager)
     }
 
-    fn try_load(memory: M) -> Result<Self, MemoryManagerInitError> {
-        let mut header = vec![0_u8; HEADER_SIZE as usize];
-        memory.read(0, &mut header);
-        if &header[0..3] != MAGIC {
+    fn initialize_backing_metadata(&self) {
+        write_fill_bytes(
+            &self.memory,
+            self.spec.bucket_allocations_address(BucketId(0)),
+            self.spec.bucket_allocations_size,
+            true,
+        );
+        write_fill_bytes(
+            &self.memory,
+            HEADER_PREFIX_SIZE,
+            self.spec.header_size - HEADER_PREFIX_SIZE,
+            false,
+        );
+
+        // Write header fields after offset 4 first, then publish magic+version last.
+        let mut header_tail = [0_u8; HEADER_PREFIX_SIZE as usize - 4];
+        header_tail[0..2].copy_from_slice(&self.allocated_buckets.to_le_bytes());
+        header_tail[2..4].copy_from_slice(&self.bucket_size_in_pages.to_le_bytes());
+        write_growing(&self.memory, 4, &header_tail);
+
+        let mut magic_and_version = [0_u8; 4];
+        magic_and_version[0..3].copy_from_slice(self.spec.magic);
+        magic_and_version[3] = self.spec.layout_version;
+        write_growing(&self.memory, 0, &magic_and_version);
+    }
+
+    fn load(memory: M, spec: LayoutSpec) -> Self {
+        let mut prefix = [0_u8; 8];
+        memory.read(0, &mut prefix);
+        assert_eq!(&prefix[0..3], spec.magic, "Bad magic.");
+        assert_eq!(prefix[3], spec.layout_version, "Unsupported version.");
+        let layout = load_validated_layout(&memory, spec, &prefix);
+        Self::from_loaded(memory, spec, layout)
+    }
+
+    fn try_load(memory: M, spec: LayoutSpec) -> Result<Self, MemoryManagerInitError> {
+        let mut prefix = [0_u8; 8];
+        memory.read(0, &mut prefix);
+        if &prefix[0..3] != spec.magic {
             return Err(MemoryManagerInitError::NonMemoryManagerLayout);
         }
-        if header[3] != LAYOUT_VERSION {
+        if prefix[3] != spec.layout_version {
             return Err(MemoryManagerInitError::InvalidLayout(
                 "Unsupported version.".to_string(),
             ));
         }
-        let layout = try_load_validated_layout(&memory, &header)
+        let layout = try_load_validated_layout(&memory, spec, &prefix)
             .map_err(|error| MemoryManagerInitError::InvalidLayout(error.to_string()))?;
-        Ok(Self::from_loaded(memory, layout))
+        Ok(Self::from_loaded(memory, spec, layout))
     }
 
     fn from_loaded(
         memory: M,
+        spec: LayoutSpec,
         layout: crate::stable::memory_manager_validation::LoadedMemoryManager,
     ) -> Self {
         Self {
+            spec,
             memory,
             allocated_buckets: layout.allocated_buckets,
             bucket_size_in_pages: layout.bucket_size_in_pages,
@@ -215,26 +325,32 @@ impl<M: Memory> MemoryManagerInner<M> {
         }
     }
 
-    fn save_header(&self) {
-        let mut header = [0_u8; HEADER_SIZE as usize];
-        header[0..3].copy_from_slice(MAGIC);
-        header[3] = LAYOUT_VERSION;
-        header[4..6].copy_from_slice(&self.allocated_buckets.to_le_bytes());
-        header[6..8].copy_from_slice(&self.bucket_size_in_pages.to_le_bytes());
-        let mut offset = 3 + 1 + 2 + 2 + HEADER_RESERVED_BYTES;
-        for size in self.memory_sizes_in_pages {
-            header[offset..offset + 8].copy_from_slice(&size.to_le_bytes());
-            offset += 8;
+    fn memory_size(&self, id: u16) -> u64 {
+        self.memory_sizes_in_pages
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn ensure_slot(&mut self, id: u16) -> Result<(), ()> {
+        let required_len = usize::from(id) + 1;
+        if self.memory_sizes_in_pages.len() < required_len {
+            let add = required_len - self.memory_sizes_in_pages.len();
+            self.memory_sizes_in_pages
+                .try_reserve(add)
+                .map_err(|_| ())?;
+            self.memory_buckets.try_reserve(add).map_err(|_| ())?;
+            self.memory_sizes_in_pages.resize(required_len, 0);
+            self.memory_buckets.resize_with(required_len, Vec::new);
         }
-        write_growing(&self.memory, 0, &header);
+        Ok(())
     }
 
-    fn memory_size(&self, id: MemoryId) -> u64 {
-        self.memory_sizes_in_pages[id.0 as usize]
-    }
-
-    fn grow(&mut self, id: MemoryId, pages: u64) -> i64 {
+    fn grow(&mut self, id: u16, pages: u64) -> i64 {
         let old_size = self.memory_size(id);
+        if pages == 0 {
+            return old_size as i64;
+        }
         let Some(new_size) = old_size.checked_add(pages) else {
             return -1;
         };
@@ -246,18 +362,18 @@ impl<M: Memory> MemoryManagerInner<M> {
         else {
             return -1;
         };
-        if target_allocated_buckets > MAX_NUM_BUCKETS {
+        if target_allocated_buckets > self.spec.max_num_buckets {
             return -1;
         }
         let Ok(new_buckets_len) = usize::try_from(new_buckets) else {
             return -1;
         };
-        let memory_bucket = &mut self.memory_buckets[id.0 as usize];
-        if memory_bucket.try_reserve(new_buckets_len).is_err() {
+        if self.ensure_slot(id).is_err() {
             return -1;
         }
-        let mut rollback_buckets = Vec::new();
-        if rollback_buckets.try_reserve(new_buckets_len).is_err() {
+        let id_index = usize::from(id);
+        let memory_bucket = &mut self.memory_buckets[id_index];
+        if memory_bucket.try_reserve(new_buckets_len).is_err() {
             return -1;
         }
 
@@ -266,7 +382,7 @@ impl<M: Memory> MemoryManagerInner<M> {
         else {
             return -1;
         };
-        let Some(pages_needed) = BUCKETS_OFFSET_IN_PAGES.checked_add(data_pages) else {
+        let Some(pages_needed) = self.spec.buckets_offset_in_pages.checked_add(data_pages) else {
             return -1;
         };
         let current_pages = self.memory.size();
@@ -278,43 +394,53 @@ impl<M: Memory> MemoryManagerInner<M> {
         }
 
         let old_allocated = self.allocated_buckets;
-        let old_bucket_len = memory_bucket.len();
+        let target_allocated =
+            u16::try_from(target_allocated_buckets).expect("allocated bucket count fits u16");
+        let new_buckets_u16 = u16::try_from(new_buckets).expect("new bucket count fits u16");
         let mut rollback = AllocationRollback {
-            memory: std::ptr::addr_of!(self.memory),
-            allocated_buckets_ptr: std::ptr::addr_of_mut!(self.allocated_buckets),
-            memory_bucket_ptr: std::ptr::addr_of_mut!(self.memory_buckets[id.0 as usize]),
-            memory_size_ptr: std::ptr::addr_of_mut!(self.memory_sizes_in_pages[id.0 as usize]),
+            spec: self.spec,
+            memory: &self.memory,
+            id,
             old_allocated,
-            old_bucket_len,
             old_size,
-            buckets: rollback_buckets,
+            bucket_count: new_buckets_u16,
+            owners_written: false,
+            size_written: false,
+            allocated_written: false,
             committed: false,
-            _memory: std::marker::PhantomData,
         };
-        for _ in 0..new_buckets {
-            let bucket = BucketId(self.allocated_buckets);
-            self.memory_buckets[id.0 as usize].push(bucket);
-            write_growing(&self.memory, bucket_allocations_address(bucket), &[id.0]);
-            rollback.buckets.push(bucket);
-            self.allocated_buckets = self
-                .allocated_buckets
-                .checked_add(1)
-                .expect("allocated bucket count overflow");
+        if new_buckets_u16 > 0 {
+            rollback.owners_written = true;
+            write_contiguous_owners(&self.memory, self.spec, old_allocated, new_buckets_u16, id);
         }
 
-        self.memory_sizes_in_pages[id.0 as usize] = new_size;
-        self.save_header();
+        rollback.size_written = true;
+        write_growing(
+            &self.memory,
+            self.spec.memory_size_offset(id),
+            &new_size.to_le_bytes(),
+        );
+        if new_buckets_u16 > 0 {
+            rollback.allocated_written = true;
+            write_growing(&self.memory, 4, &target_allocated.to_le_bytes());
+        }
+
+        // All persistent metadata writes succeeded; commit in-memory state infallibly.
         rollback.committed = true;
+        drop(rollback);
+        self.memory_buckets[id_index].extend((old_allocated..target_allocated).map(BucketId));
+        self.allocated_buckets = target_allocated;
+        self.memory_sizes_in_pages[id_index] = new_size;
         old_size as i64
     }
 
-    fn read(&self, id: MemoryId, offset: u64, dst: &mut [u8], cache: &BucketCache) {
+    fn read(&self, id: u16, offset: u64, dst: &mut [u8], cache: &BucketCache) {
         unsafe { self.read_unsafe(id, offset, dst.as_mut_ptr(), dst.len(), cache) }
     }
 
     unsafe fn read_unsafe(
         &self,
-        id: MemoryId,
+        id: u16,
         offset: u64,
         dst: *mut u8,
         count: usize,
@@ -336,7 +462,7 @@ impl<M: Memory> MemoryManagerInner<M> {
         });
     }
 
-    fn write(&self, id: MemoryId, offset: u64, src: &[u8], cache: &BucketCache) {
+    fn write(&self, id: u16, offset: u64, src: &[u8], cache: &BucketCache) {
         if src.is_empty() {
             return;
         }
@@ -355,14 +481,14 @@ impl<M: Memory> MemoryManagerInner<M> {
 
     fn for_each_bucket(
         &self,
-        MemoryId(id): MemoryId,
+        id: u16,
         offset: u64,
         mut len: u64,
         cache: &BucketCache,
         mut f: impl FnMut(u64, u64),
     ) {
         let bucket_size = self.bucket_size_in_bytes();
-        let buckets = self.memory_buckets[id as usize].as_slice();
+        let buckets = self.memory_buckets[usize::from(id)].as_slice();
         let (mut bucket_idx, mut bucket_offset) = if bucket_size.is_power_of_two() {
             let shift = bucket_size.trailing_zeros();
             ((offset >> shift) as usize, offset & (bucket_size - 1))
@@ -384,15 +510,15 @@ impl<M: Memory> MemoryManagerInner<M> {
         }
     }
 
-    fn assert_bounds(&self, id: MemoryId, offset: u64, len: u64, operation: &str) {
+    fn assert_bounds(&self, id: u16, offset: u64, len: u64, operation: &str) {
         let end = offset
             .checked_add(len)
-            .unwrap_or_else(|| panic!("{id:?}: {operation} out of bounds"));
+            .unwrap_or_else(|| panic!("MemoryId({id}): {operation} out of bounds"));
         let capacity = self
             .memory_size(id)
             .checked_mul(STABLE_PAGE_SIZE)
-            .unwrap_or_else(|| panic!("{id:?}: {operation} out of bounds"));
-        assert!(end <= capacity, "{id:?}: {operation} out of bounds");
+            .unwrap_or_else(|| panic!("MemoryId({id}): {operation} out of bounds"));
+        assert!(end <= capacity, "MemoryId({id}): {operation} out of bounds");
     }
 
     fn bucket_size_in_bytes(&self) -> u64 {
@@ -404,21 +530,21 @@ impl<M: Memory> MemoryManagerInner<M> {
     }
 
     fn bucket_address(&self, id: BucketId) -> u64 {
-        BUCKETS_OFFSET_IN_BYTES + self.bucket_size_in_bytes() * u64::from(id.0)
+        self.spec.buckets_offset_in_bytes() + self.bucket_size_in_bytes() * u64::from(id.0)
     }
 }
 
 struct AllocationRollback<'memory, M: Memory> {
-    memory: *const M,
-    allocated_buckets_ptr: *mut u16,
-    memory_bucket_ptr: *mut Vec<BucketId>,
-    memory_size_ptr: *mut u64,
+    spec: LayoutSpec,
+    memory: &'memory M,
+    id: u16,
     old_allocated: u16,
-    old_bucket_len: usize,
     old_size: u64,
-    buckets: Vec<BucketId>,
+    bucket_count: u16,
+    owners_written: bool,
+    size_written: bool,
+    allocated_written: bool,
     committed: bool,
-    _memory: std::marker::PhantomData<&'memory M>,
 }
 
 impl<M: Memory> Drop for AllocationRollback<'_, M> {
@@ -426,18 +552,30 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
         if self.committed || !std::thread::panicking() {
             return;
         }
-        unsafe {
-            *self.allocated_buckets_ptr = self.old_allocated;
-            (*self.memory_bucket_ptr).truncate(self.old_bucket_len);
-            *self.memory_size_ptr = self.old_size;
+        if self.allocated_written {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_growing(self.memory, 4, &self.old_allocated.to_le_bytes());
+            }));
         }
-        for bucket in self.buckets.iter().copied() {
-            let memory = unsafe { &*self.memory };
-            write_growing(
-                memory,
-                bucket_allocations_address(bucket),
-                &[UNALLOCATED_BUCKET_MARKER],
-            );
+        if self.size_written {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_growing(
+                    self.memory,
+                    self.spec.memory_size_offset(self.id),
+                    &self.old_size.to_le_bytes(),
+                );
+            }));
+        }
+        if self.owners_written && self.bucket_count > 0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_fill_bytes(
+                    self.memory,
+                    self.spec
+                        .bucket_allocations_address(BucketId(self.old_allocated)),
+                    u64::from(self.bucket_count) * self.spec.owner_size,
+                    true,
+                );
+            }));
         }
     }
 }
@@ -468,7 +606,7 @@ mod tests {
         }
 
         fn write(&self, offset: u64, src: &[u8]) {
-            if offset == 0 && self.fail_header_write.get() {
+            if offset == 4 && self.fail_header_write.replace(false) {
                 panic!("injected header write failure");
             }
             self.inner.write(offset, src);
@@ -498,7 +636,6 @@ mod tests {
         // Virtual size must be restored so bounds checks cannot outlive rolled-back buckets.
         assert_eq!(mem.size(), 1);
 
-        fail_header_write.set(false);
         assert_eq!(mem.grow(3), 1);
         assert_eq!(mem.size(), 4);
 

@@ -222,6 +222,7 @@ src/lib.rs:pub mod db;
 src/lib.rs:pub use db::{Db, DbError, DbHandle};
 src/lib.rs:pub use stable::memory::{DbMemory, StableMemoryError};
 src/lib.rs:pub use stable::memory_manager::{MemoryId, MemoryManager, MemoryManagerInitError};
+src/lib.rs:pub use stable::memory_manager::{WideMemoryId, WideMemoryManager};
 src/lib.rs:pub use stable::raw_memory::{DefaultMemoryImpl, Memory};
 src/stable/memory.rs:AlreadyInitialized,
 src/stable/memory.rs:ChecksumMismatch { expected: u64, actual: u64 },
@@ -249,14 +250,23 @@ src/stable/memory.rs:pub enum StableMemoryError {
 src/stable/memory.rs:pub type DbMemory = VirtualMemory<DefaultMemoryImpl>;
 src/stable/memory.rs:required_pages: u64,
 src/stable/memory.rs:size_bytes: u64,
+src/stable/memory_layout.rs:pub const fn get(self) -> u16 {
+src/stable/memory_layout.rs:pub const fn new(id: u16) -> Self {
 src/stable/memory_layout.rs:pub const fn new(id: u8) -> Self {
 src/stable/memory_layout.rs:pub struct MemoryId(pub(super) u8);
+src/stable/memory_layout.rs:pub struct WideMemoryId(pub(super) u16);
 src/stable/memory_manager.rs:pub enum MemoryManagerInitError {
 src/stable/memory_manager.rs:pub fn get(&self, id: MemoryId) -> VirtualMemory<M> {
+src/stable/memory_manager.rs:pub fn get(&self, id: WideMemoryId) -> VirtualMemory<M> {
+src/stable/memory_manager.rs:pub fn init(memory: M) -> Self {
 src/stable/memory_manager.rs:pub fn init(memory: M) -> Self {
 src/stable/memory_manager.rs:pub fn init_strict(memory: M) -> Result<Self, MemoryManagerInitError> {
+src/stable/memory_manager.rs:pub fn init_strict(memory: M) -> Result<Self, MemoryManagerInitError> {
 src/stable/memory_manager.rs:pub fn init_strict_with_bucket_size(
+src/stable/memory_manager.rs:pub fn init_strict_with_bucket_size(
+src/stable/memory_manager.rs:pub fn init_with_bucket_size(memory: M, bucket_size_in_pages: u16) -> Self {
 src/stable/memory_manager.rs:pub fn init_with_bucket_size(memory: M, bucket_size_in_pages: u16) -> Self {
 src/stable/memory_manager.rs:pub struct MemoryManager<M: Memory> {
 src/stable/memory_manager.rs:pub struct VirtualMemory<M: Memory> {
-src/stable/memory_manager.rs:pub use crate::stable::memory_layout::MemoryId;
+src/stable/memory_manager.rs:pub struct WideMemoryManager<M: Memory> {
+src/stable/memory_manager.rs:pub use crate::stable::memory_layout::{MemoryId, WideMemoryId};

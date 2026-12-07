@@ -73,7 +73,20 @@ recoverable DB migration.
 
 `MemoryManager::init_strict(memory)` is the safe initializer for callers that
 want non-empty / non-MemoryManager memory and invalid layouts as typed errors
-instead of implicit new-layout initialization or panic.
+instead of implicit new-layout initialization or panic. In canisters that store
+`MemoryManager` or `WideMemoryManager` in `thread_local!`, force strict
+initialization in `post_upgrade` so an incompatible layout fails the upgrade
+instead of trapping on the first call after upgrade.
+
+For canisters that need more than 255 virtual memories, `WideMemoryManager` and
+`WideMemoryId` (`0..=32767`) provide an opt-in wide layout with a distinct
+`MGW` magic (version `1`, 6 metadata pages = `384 KiB`). `WideMemoryManager::get`
+returns the same `VirtualMemory<M>` (`DbMemory`) type so `Db::init` and
+`DbHandle::init` work unchanged. V1 (`MGR`) and Wide (`MGW`) images are
+mutually incompatible; strict initializers reject the other format with
+`MemoryManagerInitError::NonMemoryManagerLayout` without mutating backing
+memory. Switching from V1 to Wide requires a fresh canister or empty backing
+memory (no in-place V1-to-Wide conversion is provided).
 
 ## Upgrade Contract
 
