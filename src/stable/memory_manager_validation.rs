@@ -9,9 +9,8 @@ use crate::config::STABLE_PAGE_SIZE;
 use crate::stable::memory_layout::{read_u64, BucketId, LayoutSpec, HEADER_PREFIX_SIZE};
 use crate::stable::raw_memory::Memory;
 
-const STREAM_CHUNK_U64S: usize = 512;
-const STREAM_CHUNK_BYTES: usize = STREAM_CHUNK_U64S * 8;
-const BUCKET_STREAM_CHUNK_BYTES: usize = 4096;
+const STREAM_CHUNK_BYTES: usize = 16_384;
+const STREAM_CHUNK_U64S: usize = STREAM_CHUNK_BYTES / 8;
 
 pub(super) struct LoadedMemoryManager {
     pub(super) allocated_buckets: u16,
@@ -158,10 +157,10 @@ fn read_validated_buckets<M: Memory>(
     memory_buckets: &mut Vec<Vec<BucketId>>,
 ) -> Result<(), MemoryManagerLayoutError> {
     let owner_size = usize::try_from(spec.owner_size).expect("owner size fits usize");
-    let entries_per_chunk = BUCKET_STREAM_CHUNK_BYTES / owner_size;
+    let entries_per_chunk = STREAM_CHUNK_BYTES / owner_size;
     let total_buckets = usize::try_from(spec.max_num_buckets).expect("max buckets fits usize");
     let allocated = usize::from(allocated_buckets);
-    let mut buf = [0_u8; BUCKET_STREAM_CHUNK_BYTES];
+    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
 
     let mut bucket = 0_usize;
     while bucket < total_buckets {
@@ -172,29 +171,43 @@ fn read_validated_buckets<M: Memory>(
         ));
         memory.read(offset, &mut buf[..byte_len]);
 
-        for (i, owner_bytes) in buf[..byte_len].chunks_exact(owner_size).enumerate() {
-            let current_bucket = bucket + i;
+        let alloc_in_chunk = allocated.saturating_sub(bucket).min(count);
+        for (i, owner_bytes) in buf[..alloc_in_chunk * owner_size]
+            .chunks_exact(owner_size)
+            .enumerate()
+        {
             let owner = spec.decode_owner(owner_bytes);
-            if current_bucket < allocated {
-                if owner == spec.unallocated_marker {
-                    return Err(MemoryManagerLayoutError::AllocatedBucketHasNoOwner);
-                }
-                let owner_index = usize::from(owner);
-                if owner_index >= spec.max_num_memories {
-                    return Err(MemoryManagerLayoutError::AllocatedBucketHasReservedOwner(
-                        owner,
-                    ));
-                }
-                if memory_buckets.len() <= owner_index {
-                    memory_buckets.resize_with(owner_index + 1, Vec::new);
-                }
-                memory_buckets[owner_index].push(BucketId(
-                    u16::try_from(current_bucket).expect("bucket index fits u16"),
+            if owner == spec.unallocated_marker {
+                return Err(MemoryManagerLayoutError::AllocatedBucketHasNoOwner);
+            }
+            let owner_index = usize::from(owner);
+            if owner_index >= spec.max_num_memories {
+                return Err(MemoryManagerLayoutError::AllocatedBucketHasReservedOwner(
+                    owner,
                 ));
-            } else if owner != spec.unallocated_marker {
+            }
+            if memory_buckets.len() <= owner_index {
+                memory_buckets.resize_with(owner_index + 1, Vec::new);
+            }
+            memory_buckets[owner_index].push(BucketId(
+                u16::try_from(bucket + i).expect("bucket index fits u16"),
+            ));
+        }
+
+        // Fast-path validate the unallocated tail: both V1 (0xFF) and Wide (0xFFFF)
+        // fill every byte with 0xFF, so 8-byte words must equal u64::MAX.
+        let tail = &buf[alloc_in_chunk * owner_size..byte_len];
+        let words = tail.chunks_exact(8);
+        let rem = words.remainder();
+        for word in words {
+            if u64::from_ne_bytes(word.try_into().expect("8-byte word")) != u64::MAX {
                 return Err(MemoryManagerLayoutError::UnallocatedBucketHasOwner);
             }
         }
+        if rem.iter().any(|&b| b != 0xFF) {
+            return Err(MemoryManagerLayoutError::UnallocatedBucketHasOwner);
+        }
+
         bucket += count;
     }
     Ok(())

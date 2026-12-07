@@ -62,6 +62,10 @@ spec fn u16_max() -> nat {
     65_535
 }
 
+spec fn i64_max() -> nat {
+    9_223_372_036_854_775_807
+}
+
 spec fn u64_max() -> nat {
     18_446_744_073_709_551_615
 }
@@ -128,6 +132,56 @@ proof fn wide_bucket_address_fits_u64(bucket_id: nat, bucket_size_in_pages: nat)
         0 < bucket_size_in_pages <= u16_max(),
     ensures
         wide_bucket_address(bucket_id, bucket_size_in_pages) < u64_max(),
+{
+}
+
+proof fn unallocated_marker_all_0xff_bytes()
+    ensures
+        wide_unallocated_marker() == 0xFF * 256 + 0xFF,
+{
+}
+
+proof fn valid_memory_size_fits_i64_and_bytes_fit_u64(
+    pages: nat,
+    bucket_count: nat,
+    bucket_size_in_pages: nat,
+)
+    by (nonlinear_arith)
+    requires
+        bucket_count <= wide_max_num_buckets(),
+        0 < bucket_size_in_pages <= u16_max(),
+        pages <= bucket_count * bucket_size_in_pages,
+    ensures
+        pages <= i64_max(),
+        pages * wasm_page_size() < u64_max(),
+{
+}
+
+proof fn contiguous_owner_write_stays_before_bucket_zero(old_allocated: nat, new_buckets: nat)
+    by (nonlinear_arith)
+    requires
+        old_allocated + new_buckets <= wide_max_num_buckets(),
+    ensures
+        wide_header_size() + (old_allocated + new_buckets) * wide_owner_size()
+            <= wide_buckets_offset_in_bytes(),
+{
+}
+
+proof fn in_bounds_access_bucket_index_within_allocated(
+    offset: nat,
+    len: nat,
+    size_pages: nat,
+    bucket_count: nat,
+    bucket_size_in_pages: nat,
+)
+    by (nonlinear_arith)
+    requires
+        len > 0,
+        0 < bucket_size_in_pages <= u16_max(),
+        size_pages <= bucket_count * bucket_size_in_pages,
+        offset + len <= size_pages * wasm_page_size(),
+    ensures
+        ((offset + len - 1) as nat) / (bucket_size_in_pages * wasm_page_size()) < bucket_count,
 {
 }
 

@@ -8,16 +8,15 @@
 
 use crate::config::STABLE_PAGE_SIZE;
 use crate::stable::memory_layout::{
-    write_growing, BucketCache, BucketId, LayoutSpec, MemoryLayoutKind, VirtualSegment,
-    BUCKET_SIZE_IN_PAGES, HEADER_PREFIX_SIZE, V1_LAYOUT, WIDE_LAYOUT,
+    write_contiguous_owners, write_fill_bytes, write_growing, BucketCache, BucketId, LayoutSpec,
+    MemoryLayoutKind, VirtualSegment, BUCKET_SIZE_IN_PAGES, HEADER_PREFIX_SIZE, V1_LAYOUT,
+    WIDE_LAYOUT,
 };
 pub use crate::stable::memory_layout::{MemoryId, WideMemoryId};
 use crate::stable::memory_manager_validation::{load_validated_layout, try_load_validated_layout};
 use crate::stable::raw_memory::{Memory, MemoryBackendIdentity};
 use std::cell::RefCell;
 use std::rc::Rc;
-
-const INIT_CHUNK_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MemoryIdentity {
@@ -261,37 +260,18 @@ impl<M: Memory> MemoryManagerInner<M> {
     }
 
     fn initialize_backing_metadata(&self) {
-        let owner_size = usize::try_from(self.spec.owner_size).expect("owner size fits usize");
-        let mut marker_chunk = [0_u8; INIT_CHUNK_BYTES];
-        let mut marker_bytes = [0_u8; 2];
-        let marker_len = self
-            .spec
-            .encode_owner(self.spec.unallocated_marker, &mut marker_bytes);
-        for slot in marker_chunk.chunks_exact_mut(marker_len) {
-            slot.copy_from_slice(&marker_bytes[..marker_len]);
-        }
-
-        let mut remaining_alloc_bytes = self.spec.bucket_allocations_size;
-        let mut alloc_offset = self.spec.bucket_allocations_address(BucketId(0));
-        while remaining_alloc_bytes > 0 {
-            let chunk_len = usize::try_from(remaining_alloc_bytes.min(INIT_CHUNK_BYTES as u64))
-                .expect("chunk length fits usize");
-            let aligned_len = chunk_len - (chunk_len % owner_size);
-            write_growing(&self.memory, alloc_offset, &marker_chunk[..aligned_len]);
-            alloc_offset += aligned_len as u64;
-            remaining_alloc_bytes -= aligned_len as u64;
-        }
-
-        let zero_chunk = [0_u8; INIT_CHUNK_BYTES];
-        let mut remaining_size_bytes = self.spec.header_size - HEADER_PREFIX_SIZE;
-        let mut size_offset = HEADER_PREFIX_SIZE;
-        while remaining_size_bytes > 0 {
-            let chunk_len = usize::try_from(remaining_size_bytes.min(INIT_CHUNK_BYTES as u64))
-                .expect("chunk length fits usize");
-            write_growing(&self.memory, size_offset, &zero_chunk[..chunk_len]);
-            size_offset += chunk_len as u64;
-            remaining_size_bytes -= chunk_len as u64;
-        }
+        write_fill_bytes(
+            &self.memory,
+            self.spec.bucket_allocations_address(BucketId(0)),
+            self.spec.bucket_allocations_size,
+            true,
+        );
+        write_fill_bytes(
+            &self.memory,
+            HEADER_PREFIX_SIZE,
+            self.spec.header_size - HEADER_PREFIX_SIZE,
+            false,
+        );
 
         // Write header fields after offset 4 first, then publish magic+version last.
         let mut header_tail = [0_u8; HEADER_PREFIX_SIZE as usize - 4];
@@ -396,10 +376,6 @@ impl<M: Memory> MemoryManagerInner<M> {
         if memory_bucket.try_reserve(new_buckets_len).is_err() {
             return -1;
         }
-        let mut rollback_buckets = Vec::new();
-        if rollback_buckets.try_reserve(new_buckets_len).is_err() {
-            return -1;
-        }
 
         let Some(data_pages) =
             u64::from(self.bucket_size_in_pages).checked_mul(target_allocated_buckets)
@@ -420,31 +396,22 @@ impl<M: Memory> MemoryManagerInner<M> {
         let old_allocated = self.allocated_buckets;
         let target_allocated =
             u16::try_from(target_allocated_buckets).expect("allocated bucket count fits u16");
+        let new_buckets_u16 = u16::try_from(new_buckets).expect("new bucket count fits u16");
         let mut rollback = AllocationRollback {
             spec: self.spec,
             memory: &self.memory,
             id,
             old_allocated,
             old_size,
-            buckets: rollback_buckets,
+            bucket_count: new_buckets_u16,
+            owners_written: false,
             size_written: false,
             allocated_written: false,
             committed: false,
         };
-        let mut owner_bytes = [0_u8; 2];
-        let owner_len = self.spec.encode_owner(id, &mut owner_bytes);
-        let mut next_bucket = old_allocated;
-        for _ in 0..new_buckets {
-            let bucket = BucketId(next_bucket);
-            rollback.buckets.push(bucket);
-            write_growing(
-                &self.memory,
-                self.spec.bucket_allocations_address(bucket),
-                &owner_bytes[..owner_len],
-            );
-            next_bucket = next_bucket
-                .checked_add(1)
-                .expect("allocated bucket count overflow");
+        if new_buckets_u16 > 0 {
+            rollback.owners_written = true;
+            write_contiguous_owners(&self.memory, self.spec, old_allocated, new_buckets_u16, id);
         }
 
         rollback.size_written = true;
@@ -453,16 +420,15 @@ impl<M: Memory> MemoryManagerInner<M> {
             self.spec.memory_size_offset(id),
             &new_size.to_le_bytes(),
         );
-        if new_buckets > 0 {
+        if new_buckets_u16 > 0 {
             rollback.allocated_written = true;
             write_growing(&self.memory, 4, &target_allocated.to_le_bytes());
         }
 
         // All persistent metadata writes succeeded; commit in-memory state infallibly.
         rollback.committed = true;
-        let committed_buckets = std::mem::take(&mut rollback.buckets);
         drop(rollback);
-        self.memory_buckets[id_index].extend(committed_buckets);
+        self.memory_buckets[id_index].extend((old_allocated..target_allocated).map(BucketId));
         self.allocated_buckets = target_allocated;
         self.memory_sizes_in_pages[id_index] = new_size;
         old_size as i64
@@ -574,7 +540,8 @@ struct AllocationRollback<'memory, M: Memory> {
     id: u16,
     old_allocated: u16,
     old_size: u64,
-    buckets: Vec<BucketId>,
+    bucket_count: u16,
+    owners_written: bool,
     size_written: bool,
     allocated_written: bool,
     committed: bool,
@@ -596,15 +563,13 @@ impl<M: Memory> Drop for AllocationRollback<'_, M> {
                     &self.old_size.to_le_bytes(),
                 );
             }
-            let mut marker_bytes = [0_u8; 2];
-            let marker_len = self
-                .spec
-                .encode_owner(self.spec.unallocated_marker, &mut marker_bytes);
-            for bucket in self.buckets.iter().copied() {
-                write_growing(
+            if self.owners_written && self.bucket_count > 0 {
+                write_fill_bytes(
                     self.memory,
-                    self.spec.bucket_allocations_address(bucket),
-                    &marker_bytes[..marker_len],
+                    self.spec
+                        .bucket_allocations_address(BucketId(self.old_allocated)),
+                    u64::from(self.bucket_count) * self.spec.owner_size,
+                    true,
                 );
             }
         }));

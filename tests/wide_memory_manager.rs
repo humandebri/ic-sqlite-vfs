@@ -673,4 +673,183 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn pbt_bug_cross_format_init_and_strict_init_preserve_all_bytes(
+        bucket_size in 1u16..=4,
+        v1_id in 0u8..=254,
+        wide_id in 0u16..=MAX_MEMORY_ID,
+        pages in 1u64..=3,
+    ) {
+        let v1_backing = DefaultMemoryImpl::default();
+        let v1_mgr = MemoryManager::init_with_bucket_size(v1_backing.clone(), bucket_size);
+        prop_assert_eq!(v1_mgr.get(MemoryId::new(v1_id)).grow(pages), 0);
+        let v1_before = snapshot_bytes(&v1_backing);
+
+        prop_assert!(matches!(
+            WideMemoryManager::init_strict(v1_backing.clone()),
+            Err(MemoryManagerInitError::NonMemoryManagerLayout)
+        ));
+        let wide_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = WideMemoryManager::init(v1_backing.clone());
+        }))
+        .is_err();
+        prop_assert!(wide_panicked);
+        prop_assert_eq!(snapshot_bytes(&v1_backing), v1_before);
+
+        let wide_backing = DefaultMemoryImpl::default();
+        let wide_mgr = WideMemoryManager::init_with_bucket_size(wide_backing.clone(), bucket_size);
+        prop_assert_eq!(wide_mgr.get(WideMemoryId::new(wide_id)).grow(pages), 0);
+        let wide_before = snapshot_bytes(&wide_backing);
+
+        prop_assert!(matches!(
+            MemoryManager::init_strict(wide_backing.clone()),
+            Err(MemoryManagerInitError::NonMemoryManagerLayout)
+        ));
+        let v1_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = MemoryManager::init(wide_backing.clone());
+        }))
+        .is_err();
+        prop_assert!(v1_panicked);
+        prop_assert_eq!(snapshot_bytes(&wide_backing), wide_before);
+    }
+
+    #[test]
+    fn pbt_bug_version_check_precedes_truncation_check(
+        version in 0u8..=255,
+        pages in 1u64..=6,
+    ) {
+        let backing = DefaultMemoryImpl::default();
+        prop_assert_eq!(Memory::grow(&backing, pages), 0);
+        backing.write(0, &[b'M', b'G', b'W', version, 0, 0, 1, 0]);
+
+        if version != WIDE_LAYOUT_VERSION {
+            let err = WideMemoryManager::init_strict(backing).err().expect("must fail");
+            prop_assert!(matches!(
+                err,
+                MemoryManagerInitError::InvalidLayout(m) if m.contains("Unsupported version")
+            ));
+        } else if pages < METADATA_PAGES {
+            let err = WideMemoryManager::init_strict(backing).err().expect("must fail");
+            prop_assert!(matches!(
+                err,
+                MemoryManagerInitError::InvalidLayout(m) if m.contains("backing memory truncated")
+            ));
+        }
+    }
+
+    #[test]
+    fn pbt_bug_post_write_panic_rollback_leaves_strictly_reloadable_image(
+        bucket_size in 1u16..=4,
+        wide_id in 0u16..=MAX_MEMORY_ID,
+        initial_pages in 1u64..=3,
+        extra_pages in 1u64..=6,
+        fail_kind in 0u8..3,
+    ) {
+        let panic_after_offset = Rc::new(Cell::new(None));
+        let raw = PanicAfterWriteMemory {
+            inner: DefaultMemoryImpl::default(),
+            panic_after_offset: Rc::clone(&panic_after_offset),
+        };
+        let mgr = WideMemoryManager::init_with_bucket_size(raw.clone(), bucket_size);
+        let vm = mgr.get(WideMemoryId::new(wide_id));
+        prop_assert_eq!(vm.grow(initial_pages), 0);
+        vm.write(0, b"keep");
+
+        let old_buckets = initial_pages.div_ceil(u64::from(bucket_size));
+        let new_buckets = (initial_pages + extra_pages).div_ceil(u64::from(bucket_size)) - old_buckets;
+        let target_offset = match fail_kind {
+            0 if new_buckets > 0 => HEADER_SIZE as u64 + old_buckets * 2,
+            1 => HEADER_PREFIX_SIZE as u64 + u64::from(wide_id) * 8,
+            _ if new_buckets > 0 => 4,
+            _ => HEADER_PREFIX_SIZE as u64 + u64::from(wide_id) * 8,
+        };
+
+        panic_after_offset.set(Some(target_offset));
+        let grow_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = vm.grow(extra_pages);
+        }))
+        .is_err();
+        prop_assert!(grow_panicked);
+
+        prop_assert_eq!(vm.size(), initial_pages);
+        let reloaded = WideMemoryManager::init_strict(raw.inner.clone()).expect("must reload");
+        let rvm = reloaded.get(WideMemoryId::new(wide_id));
+        prop_assert_eq!(rvm.size(), initial_pages);
+        let mut out = [0_u8; 4];
+        rvm.read(0, &mut out);
+        prop_assert_eq!(&out, b"keep");
+    }
+
+    #[test]
+    fn pbt_bug_capped_empty_backend_strict_init_fails_cleanly_and_retries(
+        max_pages in 0u64..METADATA_PAGES,
+        bucket_size in 1u16..=8,
+    ) {
+        let cap = Rc::new(Cell::new(max_pages));
+        let raw = CappedMemory {
+            inner: DefaultMemoryImpl::default(),
+            max_pages: Rc::clone(&cap),
+        };
+        prop_assert!(WideMemoryManager::init_strict_with_bucket_size(raw.clone(), bucket_size).is_err());
+        prop_assert_eq!(raw.size(), 0);
+
+        cap.set(METADATA_PAGES + u64::from(bucket_size));
+        let mgr = WideMemoryManager::init_strict_with_bucket_size(raw, bucket_size)
+            .expect("retry after raising cap");
+        prop_assert_eq!(mgr.get(WideMemoryId::new(0)).grow(1), 0);
+    }
+
+    #[test]
+    fn pbt_bug_grow_zero_noop_and_exact_partial_write_bytes(
+        bucket_size in 2u16..=8,
+        wide_id in 0u16..=MAX_MEMORY_ID,
+        new_buckets in 1u64..=4,
+    ) {
+        let write_calls = Rc::new(Cell::new(0));
+        let write_bytes = Rc::new(Cell::new(0));
+        let raw = CountingMemory {
+            inner: DefaultMemoryImpl::default(),
+            write_calls: Rc::clone(&write_calls),
+            write_bytes: Rc::clone(&write_bytes),
+        };
+        let mgr = WideMemoryManager::init_with_bucket_size(raw, bucket_size);
+        let vm = mgr.get(WideMemoryId::new(wide_id));
+
+        write_calls.set(0);
+        write_bytes.set(0);
+        prop_assert_eq!(vm.grow(0), 0);
+        prop_assert_eq!(write_calls.get(), 0);
+        prop_assert_eq!(write_bytes.get(), 0);
+
+        // Allocate `new_buckets` buckets in one batched owner write + 8B size + 2B allocated_buckets.
+        let pages = (new_buckets - 1) * u64::from(bucket_size) + 1;
+        prop_assert_eq!(vm.grow(pages), 0);
+        prop_assert_eq!(write_calls.get(), 3);
+        prop_assert_eq!(write_bytes.get(), (new_buckets as usize) * 2 + 8 + 2);
+
+        // In-bucket grow (+1 page within same bucket): 1 write call, 8 bytes.
+        write_calls.set(0);
+        write_bytes.set(0);
+        prop_assert_eq!(vm.grow(1), pages as i64);
+        prop_assert_eq!(write_calls.get(), 1);
+        prop_assert_eq!(write_bytes.get(), 8);
+    }
+
+    #[test]
+    fn pbt_bug_wide_corruption_always_rejected(
+        corruption in 0u8..5,
+        wide_id in 0u16..=MAX_MEMORY_ID,
+        reserved_owner in 32_768u16..=65_534,
+        unalloc_bucket in 1usize..MAX_NUM_BUCKETS,
+    ) {
+        let backing = match corruption {
+            0 => build_wide_image(METADATA_PAGES + 1, 1, 1, &[(wide_id, 1)], &[(0, reserved_owner)]),
+            1 => build_wide_image(METADATA_PAGES + 1, 1, 1, &[(wide_id, 1)], &[(0, UNALLOCATED_BUCKET_MARKER)]),
+            2 => build_wide_image(METADATA_PAGES + 1, 1, 1, &[(wide_id, 1)], &[(0, wide_id), (unalloc_bucket, wide_id)]),
+            3 => build_wide_image(METADATA_PAGES, 0, 1, &[(wide_id, u64::MAX)], &[]),
+            _ => build_wide_image(METADATA_PAGES, 1, 1, &[(wide_id, 1)], &[(0, wide_id)]),
+        };
+        prop_assert!(WideMemoryManager::init_strict(backing).is_err());
+    }
 }

@@ -23,14 +23,15 @@ pub(super) const WIDE_MAGIC: &[u8; 3] = b"MGW";
 pub(super) const WIDE_LAYOUT_VERSION: u8 = 1;
 pub(super) const WIDE_MAX_MEMORY_ID: u16 = 32_767;
 pub(super) const WIDE_MAX_NUM_MEMORIES: usize = 32_768;
-pub(super) const WIDE_MAX_NUM_MEMORIES_U64: u64 = 32_768;
 pub(super) const WIDE_UNALLOCATED_BUCKET_MARKER: u16 = u16::MAX;
-pub(super) const WIDE_BUCKET_OWNER_SIZE: u64 = 2;
-pub(super) const WIDE_HEADER_SIZE: u64 = HEADER_PREFIX_SIZE + WIDE_MAX_NUM_MEMORIES_U64 * 8;
-pub(super) const WIDE_BUCKET_ALLOCATIONS_SIZE: u64 = MAX_NUM_BUCKETS * WIDE_BUCKET_OWNER_SIZE;
-pub(super) const WIDE_BUCKET_ALLOCATIONS_END: u64 = WIDE_HEADER_SIZE + WIDE_BUCKET_ALLOCATIONS_SIZE;
+pub(super) const WIDE_HEADER_SIZE: u64 = HEADER_PREFIX_SIZE + (WIDE_MAX_NUM_MEMORIES as u64) * 8;
+pub(super) const WIDE_BUCKET_ALLOCATIONS_SIZE: u64 = MAX_NUM_BUCKETS * 2;
 pub(super) const WIDE_BUCKETS_OFFSET_IN_PAGES: u64 =
-    WIDE_BUCKET_ALLOCATIONS_END.div_ceil(STABLE_PAGE_SIZE);
+    (WIDE_HEADER_SIZE + WIDE_BUCKET_ALLOCATIONS_SIZE).div_ceil(STABLE_PAGE_SIZE);
+
+const FILL_CHUNK_BYTES: usize = 16_384;
+const ZERO_FILL_CHUNK: [u8; FILL_CHUNK_BYTES] = [0x00; FILL_CHUNK_BYTES];
+const UNALLOCATED_FILL_CHUNK: [u8; FILL_CHUNK_BYTES] = [0xFF; FILL_CHUNK_BYTES];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MemoryLayoutKind {
@@ -71,7 +72,7 @@ pub(super) const WIDE_LAYOUT: LayoutSpec = LayoutSpec {
     layout_version: WIDE_LAYOUT_VERSION,
     max_num_memories: WIDE_MAX_NUM_MEMORIES,
     max_num_buckets: MAX_NUM_BUCKETS,
-    owner_size: WIDE_BUCKET_OWNER_SIZE,
+    owner_size: 2,
     unallocated_marker: WIDE_UNALLOCATED_BUCKET_MARKER,
     header_size: WIDE_HEADER_SIZE,
     bucket_allocations_size: WIDE_BUCKET_ALLOCATIONS_SIZE,
@@ -228,6 +229,57 @@ pub(super) fn write_growing<M: Memory>(memory: &M, offset: u64, bytes: &[u8]) {
         assert!(memory.grow(pages) >= 0, "stable memory grow failed");
     }
     memory.write(offset, bytes);
+}
+
+pub(super) fn write_fill_bytes<M: Memory>(
+    memory: &M,
+    mut offset: u64,
+    mut len: u64,
+    fill_ff: bool,
+) {
+    let chunk = if fill_ff {
+        &UNALLOCATED_FILL_CHUNK
+    } else {
+        &ZERO_FILL_CHUNK
+    };
+    while len > 0 {
+        let take = usize::try_from(len.min(FILL_CHUNK_BYTES as u64)).expect("chunk fits usize");
+        write_growing(memory, offset, &chunk[..take]);
+        offset += take as u64;
+        len -= take as u64;
+    }
+}
+
+pub(super) fn write_contiguous_owners<M: Memory>(
+    memory: &M,
+    spec: LayoutSpec,
+    start_bucket: u16,
+    count: u16,
+    owner: u16,
+) {
+    if count == 0 {
+        return;
+    }
+    let mut owner_bytes = [0_u8; 2];
+    let owner_len = spec.encode_owner(owner, &mut owner_bytes);
+    let mut batch = [0_u8; 4096];
+    let max_entries = batch.len() / owner_len;
+    let first_batch = usize::from(count).min(max_entries);
+    for slot in batch[..first_batch * owner_len].chunks_exact_mut(owner_len) {
+        slot.copy_from_slice(&owner_bytes[..owner_len]);
+    }
+    let mut remaining = usize::from(count);
+    let mut bucket = start_bucket;
+    while remaining > 0 {
+        let take = remaining.min(max_entries);
+        write_growing(
+            memory,
+            spec.bucket_allocations_address(BucketId(bucket)),
+            &batch[..take * owner_len],
+        );
+        bucket = bucket.wrapping_add(take as u16);
+        remaining -= take;
+    }
 }
 
 pub(super) fn read_u64(bytes: &[u8]) -> u64 {
