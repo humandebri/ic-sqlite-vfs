@@ -1,7 +1,7 @@
 # API Stability
 
 This file defines the active `2.x` compatibility contract. The repository
-version is `2.2.0`. Production deployments should pin exact versions.
+version is `2.3.0`. Production deployments should pin exact versions.
 
 ## Stability Contract
 

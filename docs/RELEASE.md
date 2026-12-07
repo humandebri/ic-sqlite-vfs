@@ -43,11 +43,17 @@ check scripts を含め、`target/`、`node_modules/`、`package-lock.json` を
 含めない。PocketIC fixture は nested Cargo package なので crates.io
 tarballではなく git tag checkout 側のrelease gateで検証する。
 
+## 2.3.0 Notes
+
+See [2.3.0 release notes](RELEASE_2_3_0.md) for the opt-in `WideMemoryManager`
+/ `WideMemoryId` (`u16`, `MGW` v1) layout, performance improvements, and
+upgrade requirements. The tag workflow uses these notes as the GitHub Release
+body.
+
 ## 2.2.0 Notes
 
 See [2.2.0 release notes](RELEASE_2_2_0.md) for the raw page and row value APIs,
-sparse checksum measurements, and upgrade requirements. The tag workflow uses
-these notes as the GitHub Release body.
+sparse checksum measurements, and upgrade requirements.
 
 ## 2.1.0 Notes
 
